@@ -4,6 +4,7 @@ import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
 import { PROJECT_ROOT, loadEnvFile } from "../src/config.mjs";
+import { AuditLogger } from "../src/harness.mjs";
 import { normalizeSlashes } from "../src/http-utils.mjs";
 import { isIgnoredDir, isLikelyBinary, isSensitivePath } from "../src/security.mjs";
 import { TaskStore } from "../src/store.mjs";
@@ -83,6 +84,7 @@ function resolveCliSettings(flags) {
     bridgeUrl: String(flags.url || getVar("BRIDGE_URL", "http://127.0.0.1:8787")).replace(/\/+$/, ""),
     adminToken: String(getVar("ADMIN_TOKEN", "")).trim(),
     dataDir,
+    auditLogFile: path.join(dataDir, "audit.jsonl"),
     tasksDir: path.join(dataDir, "tasks"),
     filesRoot: getVar("FILES_ROOT") ? path.resolve(PROJECT_ROOT, getVar("FILES_ROOT")) : path.join(dataDir, "files"),
     notesRoot: getVar("NOTES_ROOT") ? path.resolve(PROJECT_ROOT, getVar("NOTES_ROOT")) : path.join(dataDir, "notes"),
@@ -175,6 +177,11 @@ async function cmdInitEnv(flags, settings) {
       "# ADMIN_PORT=8788",
       "# ADMIN_HOST=127.0.0.1",
       "TENANT_ISOLATION=true",
+      "# READ_ONLY_MODE=false",
+      "# WRITE_ALLOWED_PREFIXES=",
+      "# MCP_ACCOUNT_KEYS=acc1:gbk_replace_with_long_random_key",
+      "# REPO_MOUNTS=",
+      "# NOTE_MOUNTS=",
       "ALLOWED_ORIGINS=https://gemini.google.com",
       "",
     ].join("\n");
@@ -245,45 +252,152 @@ async function cmdHealth(settings) {
 }
 
 /**
+ * Parse and validate an optional JSON spec file for `dispatch --spec-file`.
+ */
+async function loadDispatchSpecFile(specPath) {
+  const raw = await fsp.readFile(path.resolve(String(specPath)), "utf8");
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (err) {
+    throw new Error(`Invalid JSON in --spec-file: ${err.message}`);
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("--spec-file must contain a JSON object");
+  }
+  if (
+    parsed.attached_files !== undefined &&
+    (!Array.isArray(parsed.attached_files) || parsed.attached_files.some((item) => typeof item !== "string"))
+  ) {
+    throw new Error("--spec-file 'attached_files' must be an array of strings");
+  }
+  if (
+    parsed.tags !== undefined &&
+    typeof parsed.tags !== "string" &&
+    (!Array.isArray(parsed.tags) || parsed.tags.some((item) => typeof item !== "string"))
+  ) {
+    throw new Error("--spec-file 'tags' must be a string or an array of strings");
+  }
+  if (
+    parsed.contract !== undefined &&
+    (!parsed.contract || typeof parsed.contract !== "object" || Array.isArray(parsed.contract))
+  ) {
+    throw new Error("--spec-file 'contract' must be a JSON object");
+  }
+  return parsed;
+}
+
+/**
+ * Normalize comma-separated or array tags and deduplicate while preserving order.
+ */
+function normalizeTagValues(values) {
+  const list = Array.isArray(values) ? values : [values];
+  return [
+    ...new Set(
+      list
+        .filter((v) => v !== undefined && v !== null)
+        .flatMap((t) => String(t).split(","))
+        .map((t) => t.trim())
+        .filter(Boolean)
+    ),
+  ];
+}
+
+/**
  * Create and dispatch a delegated task for Gemini APP.
  */
 async function cmdDispatch(flags, settings) {
-  const title = String(flags.title || "").trim();
-  const objective = String(flags.objective || "").trim();
+  const spec = flags["spec-file"] !== undefined ? await loadDispatchSpecFile(flags["spec-file"]) : {};
+
+  const title = String(flags.title !== undefined ? flags.title : spec.title ?? "").trim();
+  const objective = String(
+    flags.objective !== undefined ? flags.objective : spec.objective ?? ""
+  ).trim();
   if (!title || !objective) {
-    throw new Error("dispatch requires --title <text> and --objective <text>");
+    throw new Error("dispatch requires --title <text> and --objective <text> (or via --spec-file)");
   }
 
-  let context = String(flags.context || "");
+  let context = flags.context !== undefined ? String(flags.context) : String(spec.context ?? "");
   if (flags["context-file"]) {
     const fileContent = await fsp.readFile(path.resolve(String(flags["context-file"])), "utf8");
     context = context ? `${context}\n\n${fileContent}` : fileContent;
   }
 
-  const attachedFiles = Array.isArray(flags.attach) ? flags.attach : [];
-  const rawTags = [...(flags.tag || []), ...(flags.tags || [])];
-  const tags = rawTags
-    .flatMap((t) => String(t).split(","))
-    .map((t) => t.trim())
-    .filter(Boolean);
+  const specAttachments = Array.isArray(spec.attached_files)
+    ? spec.attached_files.map((item) => item.trim()).filter(Boolean)
+    : [];
+  const flagAttachments = Array.isArray(flags.attach)
+    ? flags.attach.map((item) => String(item).trim()).filter(Boolean)
+    : [];
+  const attachedFiles = [...new Set([...specAttachments, ...flagAttachments])];
 
-  const account = flags.account ? String(flags.account).trim().toLowerCase() : undefined;
+  const specTags = spec.tags !== undefined ? normalizeTagValues(spec.tags) : [];
+  const flagTags = normalizeTagValues([...(flags.tag || []), ...(flags.tags || [])]);
+  const tags = [...new Set([...specTags, ...flagTags])];
+
+  const rawPriority = flags.priority !== undefined ? flags.priority : spec.priority ?? "normal";
+  const priority = String(rawPriority).trim().toLowerCase();
+  if (!["low", "normal", "high"].includes(priority)) {
+    throw new Error(`Invalid priority '${rawPriority}'. Expected low, normal, or high.`);
+  }
+
+  const rawAccount = flags.account !== undefined ? flags.account : spec.account;
+  const account =
+    rawAccount !== undefined && String(rawAccount).trim() !== ""
+      ? String(rawAccount).trim().toLowerCase()
+      : undefined;
+
+  const rawOutputFormat =
+    flags["output-format"] !== undefined ? flags["output-format"] : spec.output_format;
+  const outputFormat =
+    rawOutputFormat !== undefined && String(rawOutputFormat).trim() !== ""
+      ? String(rawOutputFormat)
+      : undefined;
+
+  const instructions = String(
+    flags.instructions !== undefined ? flags.instructions : spec.instructions ?? ""
+  ).trim();
+
   const payload = {
     title,
     objective,
-    instructions: String(flags.instructions || "").trim(),
-    output_format: flags["output-format"] ? String(flags["output-format"]) : undefined,
+    instructions,
+    output_format: outputFormat,
     context,
     attached_files: attachedFiles,
-    priority: flags.priority || "normal",
+    priority,
     tags,
     account,
+    ...(spec.contract !== undefined ? { contract: spec.contract } : {}),
   };
 
   let task;
   if (flags.local) {
+    const audit = new AuditLogger(settings.auditLogFile);
     const store = new TaskStore(settings.tasksDir);
-    task = await store.createTask(payload);
+    try {
+      task = await store.createTask(payload);
+      await audit.log({
+        category: "admin_api",
+        action: "local_cli:dispatch",
+        status: "ok",
+        actor: "local_cli",
+        args: { title, account: task.account, priority: task.priority },
+        result: { id: task.id, account: task.account },
+      });
+    } catch (err) {
+      await audit.log({
+        category: "admin_api",
+        action: "local_cli:dispatch",
+        status: "error",
+        actor: "local_cli",
+        args: { title, account },
+        error: err?.message || String(err),
+      });
+      throw err;
+    } finally {
+      await audit.flush();
+    }
   } else {
     const res = await apiRequest(settings, "POST", "/api/tasks", { body: payload });
     task = res.task;
@@ -315,8 +429,31 @@ async function cmdList(flags, settings) {
 
   let tasks;
   if (flags.local) {
+    const audit = new AuditLogger(settings.auditLogFile);
     const store = new TaskStore(settings.tasksDir);
-    tasks = await store.listTasks({ status, limit, tag, account });
+    try {
+      tasks = await store.listTasks({ status, limit, tag, account });
+      await audit.log({
+        category: "admin_api",
+        action: "local_cli:list",
+        status: "ok",
+        actor: "local_cli",
+        args: { status, limit, tag, account },
+        result: { count: tasks.length },
+      });
+    } catch (err) {
+      await audit.log({
+        category: "admin_api",
+        action: "local_cli:list",
+        status: "error",
+        actor: "local_cli",
+        args: { status, limit, tag, account },
+        error: err?.message || String(err),
+      });
+      throw err;
+    } finally {
+      await audit.flush();
+    }
   } else {
     const q = new URLSearchParams({
       status,
@@ -364,8 +501,31 @@ async function cmdPull(args, flags, settings) {
 
   let task;
   if (flags.local) {
+    const audit = new AuditLogger(settings.auditLogFile);
     const store = new TaskStore(settings.tasksDir);
-    task = await store.getTask(taskId);
+    try {
+      task = await store.getTask(taskId);
+      await audit.log({
+        category: "admin_api",
+        action: "local_cli:pull",
+        status: "ok",
+        actor: "local_cli",
+        args: { task_id: taskId, has_out: Boolean(flags.out) },
+        result: { id: task.id, status: task.status },
+      });
+    } catch (err) {
+      await audit.log({
+        category: "admin_api",
+        action: "local_cli:pull",
+        status: "error",
+        actor: "local_cli",
+        args: { task_id: taskId },
+        error: err?.message || String(err),
+      });
+      throw err;
+    } finally {
+      await audit.flush();
+    }
   } else {
     const res = await apiRequest(settings, "GET", `/api/tasks/${encodeURIComponent(taskId)}`);
     task = res.task;
@@ -530,15 +690,16 @@ Commands:
   init-env                                    Generate .env secrets & initialize data/ folders
   health                                      Check remote server health (/api/health)
   dispatch --title ... --objective ...        Create task & print 1-line Gemini APP prompt
-           [--instructions ...] [--output-format ...] [--context ...] [--context-file <path>]
-           [--attach <rel_path>]... [--priority low|normal|high] [--tags a,b] [--account personal|work] [--local]
+           [--spec-file <json_path>] [--instructions ...] [--output-format ...] [--context ...]
+           [--context-file <path>] [--attach <rel_path>]... [--priority low|normal|high]
+           [--tags a,b] [--account personal|work] [--local]
   list [--status all|pending|in_progress|completed|archived|proposed] [--account <name>] [--limit 20] [--local] [--json]
   proposals [--account <name>] [--limit 20] [--local] [--json]   List reverse proposals submitted by Gemini APP
   pull <task_id> [--out <path>] [--local]     Print summary and save/print deliverable
-  push-file <local_path> <remote_rel_path> [--account <name>]   Upload text file to FILES_ROOT
-  push-note <local_path> <remote_rel_path>                      Upload Markdown/text note to NOTES_ROOT
-  pull-file <remote_rel_path> <local_path> [--account <name>]   Download file from FILES_ROOT (or --bucket notes|repos)
-  push-repo <local_dir> <repo_name>           Sync clean text repo tree to REPOS_ROOT/<repo_name>
+  push-file <local_path> <remote_rel_path> [--account <name>]   Upload text file to FILES_ROOT (HTTP only)
+  push-note <local_path> <remote_rel_path>                      Upload Markdown/text note to NOTES_ROOT (HTTP only)
+  pull-file <remote_rel_path> <local_path> [--account <name>]   Download file from FILES_ROOT (or --bucket notes|repos; HTTP only)
+  push-repo <local_dir> <repo_name>           Sync clean text repo tree to REPOS_ROOT/<repo_name> (HTTP only)
 
 Global flags:
   --env <path>    Override .env path

@@ -8,7 +8,7 @@ import { AuditLogger, SnapshotStore } from "./harness.mjs";
 import { HttpError, sendJson } from "./http-utils.mjs";
 import { createMcpHandler } from "./mcp.mjs";
 import { OAuthManager, getBaseUrl, handleOAuthRequest } from "./oauth.mjs";
-import { TaskStore } from "./store.mjs";
+import { AsyncKeyLock, TaskStore } from "./store.mjs";
 
 let cachedLogoSvg = null;
 try {
@@ -153,7 +153,7 @@ function enforceOrigin(req, res, config, pathname = "") {
 }
 
 /**
- * Create the Gemini Bridge HTTP server without binding until caller invokes `.listen()`.
+ * Create the Gemini Handoff HTTP server without binding until caller invokes `.listen()`.
  * @param {Record<string, any>} [configOrOverrides]
  */
 export function createBridgeServer(configOrOverrides = {}) {
@@ -181,7 +181,8 @@ export function createBridgeServer(configOrOverrides = {}) {
     config.snapshotsDir || path.join(config.dataDir || path.dirname(config.tasksDir), "snapshots"),
     { retentionPerFile: config.snapshotRetention }
   );
-  const handleMcp = createMcpHandler({ store, oauth, config, audit, snapshots });
+  const fileLock = new AsyncKeyLock();
+  const handleMcp = createMcpHandler({ store, oauth, config, audit, snapshots, fileLock });
   const splitAdminPort = config.adminPort !== null && config.adminPort !== undefined;
 
   const server = http.createServer(async (req, res) => {
@@ -235,7 +236,7 @@ export function createBridgeServer(configOrOverrides = {}) {
           });
           return;
         }
-        if (await handleAdminApiRequest(req, res, url, config, store)) {
+        if (await handleAdminApiRequest(req, res, url, config, store, { audit, snapshots, fileLock })) {
           return;
         }
       }
@@ -290,7 +291,7 @@ export function createBridgeServer(configOrOverrides = {}) {
           res.end();
           return;
         }
-        if (await handleAdminApiRequest(req, res, url, config, store)) {
+        if (await handleAdminApiRequest(req, res, url, config, store, { audit, snapshots, fileLock })) {
           return;
         }
         sendJson(res, 404, { error: "not_found", path: redactKeySegments(url.pathname) });
@@ -300,7 +301,7 @@ export function createBridgeServer(configOrOverrides = {}) {
     });
   }
 
-  return { server, adminServer, store, oauth, audit, snapshots, config };
+  return { server, adminServer, store, oauth, audit, snapshots, fileLock, config };
 }
 
 const isMain =
@@ -309,6 +310,25 @@ const isMain =
 
 if (isMain) {
   const { server, adminServer, config } = createBridgeServer();
+  const onListenError = (label, host, port, otherServer = null) => (err) => {
+    if (err?.code === "EADDRINUSE") {
+      console.error(
+        `[error] ${label} cannot bind http://${host}:${port} (port already in use). Set a different port in .env.`
+      );
+    } else {
+      console.error(
+        `[error] ${label} listen failed on http://${host}:${port}: ${err?.message || err}`
+      );
+    }
+    try {
+      otherServer?.close();
+    } catch {
+      // Ignore cleanup error
+    }
+    process.exit(1);
+  };
+
+  server.on("error", onListenError("MCP server", config.host, config.port));
   server.listen(config.port, config.host, () => {
     const publicHint = config.publicBaseUrl ? ` (public: ${config.publicBaseUrl})` : "";
     console.log(
@@ -318,6 +338,7 @@ if (isMain) {
   });
 
   if (adminServer) {
+    adminServer.on("error", onListenError("Admin API", config.adminHost, config.adminPort, server));
     adminServer.listen(config.adminPort, config.adminHost, () => {
       console.log(
         `gemini-handoff-mcp admin API listening on http://${config.adminHost}:${config.adminPort}`

@@ -1,6 +1,7 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import { APP_VERSION, resolveTenantFilesRoot } from "./config.mjs";
+import { PolicyError, makeFileLockKey } from "./harness.mjs";
 import {
   HttpError,
   extractBearerToken,
@@ -10,6 +11,7 @@ import {
   sendText,
 } from "./http-utils.mjs";
 import { isLikelyBinary, resolveSandboxedPath, timingSafeEqualStr } from "./security.mjs";
+import { atomicWriteFile } from "./store.mjs";
 
 const ADMIN_MAX_BODY_BYTES = 2 * 1024 * 1024;
 const JSON_MAX_BODY_BYTES = 3 * 1024 * 1024;
@@ -54,8 +56,11 @@ function mapErrorToHttp(err) {
   if (err instanceof HttpError) {
     throw err;
   }
+  if (err instanceof PolicyError) {
+    throw new HttpError(403, err.message);
+  }
   const msg = err?.message || String(err);
-  if (msg.startsWith("Task not found") || msg.includes("does not exist")) {
+  if (err?.code === "ENOENT" || msg.startsWith("Task not found") || msg.includes("does not exist")) {
     throw new HttpError(404, msg);
   }
   throw new HttpError(400, msg);
@@ -70,9 +75,21 @@ function mapErrorToHttp(err) {
  * @param {URL} url
  * @param {Record<string, any>} config
  * @param {import("./store.mjs").TaskStore} store
+ * @param {{
+ *   audit?: import("./harness.mjs").AuditLogger,
+ *   snapshots?: import("./harness.mjs").SnapshotStore,
+ *   fileLock?: import("./store.mjs").AsyncKeyLock
+ * }} [deps]
  * @returns {Promise<boolean>}
  */
-export async function handleAdminApiRequest(req, res, url, config, store) {
+export async function handleAdminApiRequest(
+  req,
+  res,
+  url,
+  config,
+  store,
+  { audit, snapshots, fileLock } = {}
+) {
   const pathname = url.pathname;
   if (!pathname.startsWith("/api/")) {
     return false;
@@ -111,8 +128,24 @@ export async function handleAdminApiRequest(req, res, url, config, store) {
       const body = await readJsonBody(req, JSON_MAX_BODY_BYTES);
       try {
         const task = await store.createTask(body);
+        audit?.log({
+          category: "admin_api",
+          action: "create_task",
+          status: "ok",
+          actor: "admin",
+          args: { title: body?.title, account: task.account, priority: task.priority },
+          result: { id: task.id, account: task.account },
+        });
         sendJson(res, 201, { task });
       } catch (err) {
+        audit?.log({
+          category: "admin_api",
+          action: "create_task",
+          status: "error",
+          actor: "admin",
+          args: { title: body?.title },
+          error: err?.message || String(err),
+        });
         mapErrorToHttp(err);
       }
       return true;
@@ -144,8 +177,24 @@ export async function handleAdminApiRequest(req, res, url, config, store) {
     if (req.method === "DELETE") {
       try {
         const task = await store.archiveTask(taskId);
+        audit?.log({
+          category: "admin_api",
+          action: "archive_task",
+          status: "ok",
+          actor: "admin",
+          args: { task_id: taskId },
+          result: { id: task.id, status: task.status },
+        });
         sendJson(res, 200, { ok: true, task });
       } catch (err) {
+        audit?.log({
+          category: "admin_api",
+          action: "archive_task",
+          status: "error",
+          actor: "admin",
+          args: { task_id: taskId },
+          error: err?.message || String(err),
+        });
         mapErrorToHttp(err);
       }
       return true;
@@ -170,28 +219,99 @@ export async function handleAdminApiRequest(req, res, url, config, store) {
     }
 
     const relPath = decodeRelativeSyncPath(syncMatch[2]);
+    const cleanAccount = String(account || "default").trim().toLowerCase() || "default";
+    const runLocked = (lockKey, fn) => (fileLock ? fileLock.withLock(lockKey, fn) : fn());
 
     if (req.method === "PUT") {
+      if (Boolean(config.readOnlyMode)) {
+        audit?.log({
+          category: "admin_api",
+          action: "sync_put",
+          status: "blocked",
+          actor: "admin",
+          args: { bucket, path: relPath, account: cleanAccount },
+          error: "read_only_mode",
+        });
+        throw new HttpError(403, "Server is running in READ_ONLY_MODE");
+      }
+
       const content = await readRawBody(req, ADMIN_MAX_BODY_BYTES);
-      let resolved;
+      let preResolved;
       try {
-        resolved = await resolveSandboxedPath(bucketRoot, relPath, {
+        preResolved = await resolveSandboxedPath(bucketRoot, relPath, {
           allowRoot: false,
           mustExist: false,
         });
       } catch (err) {
+        audit?.log({
+          category: "admin_api",
+          action: "sync_put",
+          status: "error",
+          actor: "admin",
+          args: { bucket, path: relPath, account: cleanAccount },
+          error: err?.message || String(err),
+        });
         mapErrorToHttp(err);
       }
 
-      await fs.mkdir(path.dirname(resolved.fullPath), { recursive: true });
-      await fs.writeFile(resolved.fullPath, content, "utf8");
-      const bytes = Buffer.byteLength(content, "utf8");
-      sendJson(res, 200, {
-        ok: true,
-        bucket,
-        path: resolved.relPath,
-        bytes,
+      const lockKey = makeFileLockKey(preResolved.fullPath);
+      const outcome = await runLocked(lockKey, async () => {
+        try {
+          const resolved = await resolveSandboxedPath(bucketRoot, relPath, {
+            allowRoot: false,
+            mustExist: false,
+          });
+          let backupId = null;
+          if (resolved.exists) {
+            const stat = await fs.stat(resolved.fullPath);
+            if (!stat.isFile()) {
+              throw new HttpError(400, `Path is not a file: ${resolved.relPath}`);
+            }
+            if (bucket === "files" && snapshots) {
+              const snap = await snapshots.capture({
+                fullPath: resolved.fullPath,
+                relPath: resolved.relPath,
+                reason: "admin_sync_put",
+                tool: "admin_api",
+                actor: "admin",
+                account: cleanAccount,
+              });
+              backupId = snap?.id || null;
+            }
+          }
+
+          await fs.mkdir(path.dirname(resolved.fullPath), { recursive: true });
+          await atomicWriteFile(resolved.fullPath, content);
+          const bytes = Buffer.byteLength(content, "utf8");
+          audit?.log({
+            category: "admin_api",
+            action: "sync_put",
+            status: "ok",
+            actor: "admin",
+            args: { bucket, path: resolved.relPath, account: cleanAccount },
+            result: { bytes, ...(backupId ? { backup_id: backupId } : {}) },
+          });
+          return {
+            ok: true,
+            bucket,
+            path: resolved.relPath,
+            bytes,
+            ...(backupId ? { backup_id: backupId } : {}),
+          };
+        } catch (err) {
+          audit?.log({
+            category: "admin_api",
+            action: "sync_put",
+            status: "error",
+            actor: "admin",
+            args: { bucket, path: relPath, account: cleanAccount },
+            error: err?.message || String(err),
+          });
+          mapErrorToHttp(err);
+        }
       });
+
+      sendJson(res, 200, outcome);
       return true;
     }
 
@@ -225,27 +345,90 @@ export async function handleAdminApiRequest(req, res, url, config, store) {
     }
 
     if (req.method === "DELETE") {
-      let resolved;
+      if (Boolean(config.readOnlyMode)) {
+        audit?.log({
+          category: "admin_api",
+          action: "sync_delete",
+          status: "blocked",
+          actor: "admin",
+          args: { bucket, path: relPath, account: cleanAccount },
+          error: "read_only_mode",
+        });
+        throw new HttpError(403, "Server is running in READ_ONLY_MODE");
+      }
+
+      let preResolved;
       try {
-        resolved = await resolveSandboxedPath(bucketRoot, relPath, {
+        preResolved = await resolveSandboxedPath(bucketRoot, relPath, {
           allowRoot: false,
           mustExist: true,
         });
       } catch (err) {
+        audit?.log({
+          category: "admin_api",
+          action: "sync_delete",
+          status: "error",
+          actor: "admin",
+          args: { bucket, path: relPath, account: cleanAccount },
+          error: err?.message || String(err),
+        });
         mapErrorToHttp(err);
       }
 
-      const stat = await fs.stat(resolved.fullPath);
-      if (!stat.isFile()) {
-        throw new HttpError(400, `Path is not a file: ${resolved.relPath}`);
-      }
+      const lockKey = makeFileLockKey(preResolved.fullPath);
+      const outcome = await runLocked(lockKey, async () => {
+        try {
+          const resolved = await resolveSandboxedPath(bucketRoot, relPath, {
+            allowRoot: false,
+            mustExist: true,
+          });
+          const stat = await fs.stat(resolved.fullPath);
+          if (!stat.isFile()) {
+            throw new HttpError(400, `Path is not a file: ${resolved.relPath}`);
+          }
 
-      await fs.unlink(resolved.fullPath);
-      sendJson(res, 200, {
-        ok: true,
-        bucket,
-        path: resolved.relPath,
+          let backupId = null;
+          if (bucket === "files" && snapshots) {
+            const snap = await snapshots.capture({
+              fullPath: resolved.fullPath,
+              relPath: resolved.relPath,
+              reason: "admin_sync_delete",
+              tool: "admin_api",
+              actor: "admin",
+              account: cleanAccount,
+            });
+            backupId = snap?.id || null;
+          }
+
+          await fs.unlink(resolved.fullPath);
+          audit?.log({
+            category: "admin_api",
+            action: "sync_delete",
+            status: "ok",
+            actor: "admin",
+            args: { bucket, path: resolved.relPath, account: cleanAccount },
+            result: backupId ? { backup_id: backupId } : { deleted: true },
+          });
+          return {
+            ok: true,
+            bucket,
+            path: resolved.relPath,
+            ...(backupId ? { backup_id: backupId } : {}),
+          };
+        } catch (err) {
+          audit?.log({
+            category: "admin_api",
+            action: "sync_delete",
+            status: "error",
+            actor: "admin",
+            args: { bucket, path: relPath, account: cleanAccount },
+            error: err?.message || String(err),
+          });
+          mapErrorToHttp(err);
+        }
       });
+
+      sendJson(res, 200, outcome);
       return true;
     }
 

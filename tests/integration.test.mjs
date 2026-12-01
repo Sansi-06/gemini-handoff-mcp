@@ -7,7 +7,15 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { promisify } from "node:util";
-import { PROJECT_ROOT, loadConfig } from "../src/config.mjs";
+import { APP_VERSION, PROJECT_ROOT, loadConfig } from "../src/config.mjs";
+import {
+  AuditLogger,
+  SnapshotStore,
+  makeFileLockKey,
+  redactSecretValues,
+  sanitizeForAudit,
+} from "../src/harness.mjs";
+import { sha256Hex } from "../src/security.mjs";
 import { createBridgeServer } from "../src/server.mjs";
 
 const execFileAsync = promisify(execFile);
@@ -1491,7 +1499,7 @@ test("P0/P1 security hardening: tenant isolation, annotations, state machine, Or
       })
     ).json.result.content[0].text
   );
-  assert.equal(acc1Status.harness_version, "1.0.0");
+  assert.equal(acc1Status.harness_version, APP_VERSION);
   assert.equal(acc1Status.queue.counts.proposed, 1);
   assert.equal(acc1Status.queue.counts.total, 1);
   assert.equal(acc1Status.configured_accounts, undefined);
@@ -1887,4 +1895,417 @@ test("OAuth tunnel same-origin without PUBLIC_BASE_URL, SnapshotStore per-accoun
   assert.equal(finalSessions.includes(s1Id), true, "MRU session s1 must be retained");
   assert.equal(finalSessions.includes(s2Id), false, "LRU session s2 must be evicted");
   assert.equal(finalSessions.includes(s3Id), true, "New session s3 must be retained");
+});
+
+test("v1.0.1 Admin API cross-plane fileLock, snapshots, audit logging, and READ_ONLY_MODE", async (t) => {
+  const tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), "gemini-handoff-v101-admin-"));
+  const adminToken = "gb_adm_v101_admin_token_0123456789";
+  const ownerPassphrase = "v101-owner-passphrase";
+
+  const config = loadConfig({
+    skipDotEnv: true,
+    baseDir: tempRoot,
+    dataDir: "./data",
+    port: 0,
+    host: "127.0.0.1",
+    ownerPassphrase,
+    adminToken,
+    tenantIsolation: false,
+    readOnlyMode: false,
+    allowedOrigins: "https://gemini.google.com",
+  });
+
+  const { server, snapshots, audit, fileLock } = createBridgeServer(config);
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const address = server.address();
+  const baseUrl = `http://127.0.0.1:${address.port}`;
+  t.after(() => new Promise((resolve) => server.close(() => resolve())));
+
+  const authHeaders = { Authorization: `Bearer ${adminToken}` };
+
+  // 1. Cross-plane fileLock key canonicalization check
+  if (process.platform === "win32") {
+    assert.equal(
+      makeFileLockKey(path.join(config.filesRoot, "Dir/File.md")),
+      makeFileLockKey(path.join(config.filesRoot, "dir/file.md")),
+      "Windows lock keys must be case-insensitive"
+    );
+  }
+
+  // 2. PUT /api/sync/files creates, overwrites with backup_id, and DELETE removes with backup_id
+  const put1 = await fetch(`${baseUrl}/api/sync/files/shared/spec.md`, {
+    method: "PUT",
+    headers: { ...authHeaders, "Content-Type": "text/plain" },
+    body: "v1-content",
+  });
+  assert.equal(put1.status, 200);
+  const put1Json = await put1.json();
+  assert.equal(put1Json.backup_id, undefined, "Initial write has no prior backup_id");
+
+  const put2 = await fetch(`${baseUrl}/api/sync/files/shared/spec.md`, {
+    method: "PUT",
+    headers: { ...authHeaders, "Content-Type": "text/plain" },
+    body: "v2-content",
+  });
+  assert.equal(put2.status, 200);
+  const put2Json = await put2.json();
+  assert.ok(put2Json.backup_id, "Overwrite via Admin API must capture a SnapshotStore backup_id");
+
+  const delRes = await fetch(`${baseUrl}/api/sync/files/shared/spec.md`, {
+    method: "DELETE",
+    headers: authHeaders,
+  });
+  assert.equal(delRes.status, 200);
+  const delJson = await delRes.json();
+  assert.ok(delJson.backup_id, "DELETE via Admin API must capture a pre-delete SnapshotStore backup_id");
+
+  const restored = await snapshots.restore({
+    snapshotId: put2Json.backup_id,
+    filesRoot: config.filesRoot,
+    config,
+    actor: "test",
+    account: "default",
+    fileLock,
+  });
+  assert.equal(restored.restored_path, "shared/spec.md");
+  assert.equal(
+    await fs.readFile(path.join(config.filesRoot, "shared/spec.md"), "utf8"),
+    "v1-content"
+  );
+
+  // 3. PUT over an existing directory must return HTTP 400 (not 500)
+  await fs.mkdir(path.join(config.filesRoot, "existing-dir"), { recursive: true });
+  const putDir = await fetch(`${baseUrl}/api/sync/files/existing-dir`, {
+    method: "PUT",
+    headers: { ...authHeaders, "Content-Type": "text/plain" },
+    body: "should-fail",
+  });
+  assert.equal(putDir.status, 400);
+
+  // 4. POST /api/tasks and DELETE /api/tasks/:id must emit audit entries
+  const createTaskRes = await fetch(`${baseUrl}/api/tasks`, {
+    method: "POST",
+    headers: { ...authHeaders, "Content-Type": "application/json" },
+    body: JSON.stringify({ title: "Audit Task", objective: "Verify admin audit log" }),
+  });
+  assert.equal(createTaskRes.status, 201);
+  const createdTask = (await createTaskRes.json()).task;
+
+  const delTaskRes = await fetch(`${baseUrl}/api/tasks/${createdTask.id}`, {
+    method: "DELETE",
+    headers: authHeaders,
+  });
+  assert.equal(delTaskRes.status, 200);
+
+  // 5. Concurrent Admin API (default) + MCP (admin) writes serialize cleanly on shared fileLock
+  const initMcp = await fetch(`${baseUrl}/mcp`, {
+    method: "POST",
+    headers: {
+      ...authHeaders,
+      "Content-Type": "application/json",
+      Accept: "application/json",
+    },
+    body: JSON.stringify({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "initialize",
+      params: {
+        protocolVersion: "2025-11-25",
+        capabilities: {},
+        clientInfo: { name: "lock-test", version: "1.0" },
+      },
+    }),
+  });
+  assert.equal(initMcp.status, 200);
+  const sid = initMcp.headers.get("mcp-session-id");
+
+  const concurrentOps = [];
+  for (let i = 0; i < 6; i += 1) {
+    concurrentOps.push(
+      fetch(`${baseUrl}/api/sync/files/shared/race.txt`, {
+        method: "PUT",
+        headers: { ...authHeaders, "Content-Type": "text/plain" },
+        body: `admin-sync-${i}`.repeat(20),
+      })
+    );
+    concurrentOps.push(
+      fetch(`${baseUrl}/mcp`, {
+        method: "POST",
+        headers: {
+          ...authHeaders,
+          "Mcp-Session-Id": sid,
+          "Content-Type": "application/json",
+          Accept: "application/json",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 10 + i,
+          method: "tools/call",
+          params: {
+            name: "write_file",
+            arguments: {
+              path: "shared/race.txt",
+              content: `mcp-write-${i}`.repeat(20),
+              mode: "overwrite",
+            },
+          },
+        }),
+      })
+    );
+  }
+  const raceResults = await Promise.all(concurrentOps);
+  for (const res of raceResults) {
+    assert.equal(res.status, 200, "Concurrent serialized writes must all return 200 without EPERM/ENOENT");
+  }
+
+  // 6. READ_ONLY_MODE blocks /api/sync/* (files, notes, repos) with 403 while allowing POST /api/tasks
+  config.readOnlyMode = true;
+  for (const bucket of ["files", "notes", "repos"]) {
+    const blockedPut = await fetch(`${baseUrl}/api/sync/${bucket}/ro-check.txt`, {
+      method: "PUT",
+      headers: { ...authHeaders, "Content-Type": "text/plain" },
+      body: "blocked",
+    });
+    assert.equal(blockedPut.status, 403, `PUT /api/sync/${bucket} must be 403 in READ_ONLY_MODE`);
+
+    const blockedDel = await fetch(`${baseUrl}/api/sync/${bucket}/ro-check.txt`, {
+      method: "DELETE",
+      headers: authHeaders,
+    });
+    assert.equal(blockedDel.status, 403, `DELETE /api/sync/${bucket} must be 403 in READ_ONLY_MODE`);
+  }
+
+  const roTaskRes = await fetch(`${baseUrl}/api/tasks`, {
+    method: "POST",
+    headers: { ...authHeaders, "Content-Type": "application/json" },
+    body: JSON.stringify({ title: "Allowed in RO", objective: "Task queue remains writable" }),
+  });
+  assert.equal(roTaskRes.status, 201);
+
+  await audit.flush();
+  const auditLines = (await fs.readFile(config.auditLogFile, "utf8"))
+    .trim()
+    .split(/\r?\n/)
+    .map((line) => JSON.parse(line));
+  assert.ok(auditLines.some((e) => e.category === "admin_api" && e.action === "create_task" && e.status === "ok"));
+  assert.ok(auditLines.some((e) => e.category === "admin_api" && e.action === "archive_task" && e.status === "ok"));
+  assert.ok(auditLines.some((e) => e.category === "admin_api" && e.action === "sync_put" && e.status === "ok"));
+  assert.ok(auditLines.some((e) => e.category === "admin_api" && e.action === "sync_delete" && e.status === "ok"));
+  assert.ok(auditLines.some((e) => e.category === "admin_api" && e.action === "sync_put" && e.status === "blocked"));
+});
+
+test("v1.0.1 redactSecretValues & AuditLogger scrub embedded secrets without corrupting normal IDs", async () => {
+  const tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), "gemini-handoff-v101-redact-"));
+  const logFile = path.join(tempRoot, "audit.jsonl");
+  const logger = new AuditLogger(logFile);
+
+  // Short values (<= 240 chars each) + harmless hyphenated identifier
+  const sanitizedId = sanitizeForAudit({ note: "See task-documentation_for_project_v2" });
+  assert.equal(
+    sanitizedId.note,
+    "See task-documentation_for_project_v2",
+    "Normal hyphenated IDs must not be redacted"
+  );
+  for (const [secret, forbiddenFragment] of [
+    ["gb_adm_0123456789abcdef", "gb_adm_"],
+    ["gb_at_0123456789abcdef", "gb_at_"],
+    ["gb_rt_0123456789abcdef", "gb_rt_"],
+    ["gb_s_0123456789abcdef0123456789abcdef", "gb_s_"],
+    ["gbk_abc.def~123-456", "gbk_"],
+    ["sk-proj-0123456789abcdefghij", "sk-proj-"],
+    ["AIzaSyDummyKey0123456789abcdefghijklmno", "AIza"],
+    ["ghp_0123456789abcdefghijklmnopqrstuvwxyz", "ghp_"],
+    ["bearer AbCdEf0123456789+/", "AbCdEf"],
+    ["-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA\n-----END RSA PRIVATE KEY-----", "MIIEow"],
+  ]) {
+    const out = sanitizeForAudit({ msg: `token=${secret}` });
+    assert.equal(typeof out.msg, "string");
+    assert.equal(
+      out.msg.includes(forbiddenFragment),
+      false,
+      `Secret fragment '${forbiddenFragment}' must be redacted`
+    );
+  }
+
+  // Long (>240 chars) value where secret crosses the 55-90 char preview boundary
+  const boundaryPayload = `${"x".repeat(60)} sk-proj-0123456789abcdefghij${"y".repeat(200)}`;
+  const sanitizedLong = sanitizeForAudit(boundaryPayload);
+  assert.equal(sanitizedLong._omitted, true);
+  assert.equal(sanitizedLong.sha256_prefix, sha256Hex(boundaryPayload).slice(0, 12));
+  assert.equal(sanitizedLong.preview.includes("sk-proj-"), false, "Preview must redact boundary-crossing secrets");
+  assert.equal(sanitizedLong.preview.includes("0123456789"), false, "Preview must not leak secret suffix");
+
+  await logger.log({
+    category: "admin_api",
+    action: "redact_test",
+    status: "error",
+    actor: "test",
+    error: `Auth failed with ${redactSecretValues("gb_at_0123456789abcdef")} and Bearer SecretTokenValue123456`,
+  });
+  await logger.flush();
+
+  const logged = await fs.readFile(logFile, "utf8");
+  assert.equal(logged.includes("gb_at_0123456789abcdef"), false);
+  assert.equal(logged.includes("SecretTokenValue123456"), false);
+});
+
+test("v1.0.1 CLI --spec-file precedence/validation and --local audit flushing", async () => {
+  const tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), "gemini-handoff-v101-cli-"));
+  const dataDir = path.join(tempRoot, "data");
+  const cliPath = path.join(PROJECT_ROOT, "cli", "handoff-cli.mjs");
+
+  const emptyEnv = path.join(tempRoot, ".env");
+  await fs.writeFile(emptyEnv, "READ_ONLY_MODE=true\n", "utf8");
+
+  // 1. Empty list --local early return still flushes audit.jsonl
+  const emptyList = await execFileAsync(process.execPath, [
+    cliPath,
+    "list",
+    "--local",
+    "--env",
+    emptyEnv,
+    "--data-dir",
+    dataDir,
+  ]);
+  assert.ok(emptyList.stdout.includes("No tasks found"));
+
+  // 2. --spec-file with Chinese text, newlines, quotes, and contract; unset CLI flags do not clobber spec
+  const specPath = path.join(tempRoot, "spec.json");
+  await fs.writeFile(
+    specPath,
+    JSON.stringify({
+      title: '中文标题 "带引号"',
+      objective: "第一行\n第二行目标",
+      instructions: "Spec instructions must survive unset flags",
+      priority: "high",
+      tags: ["from-spec", "v1.0.1"],
+      attached_files: ["a.md"],
+      contract: { required_sections: ["## Summary"] },
+    }),
+    "utf8"
+  );
+
+  const disp = await execFileAsync(process.execPath, [
+    cliPath,
+    "dispatch",
+    "--local",
+    "--env",
+    emptyEnv,
+    "--data-dir",
+    dataDir,
+    "--spec-file",
+    specPath,
+    "--title",
+    "CLI Override Title",
+    "--attach",
+    "b.md",
+  ]);
+  const taskMatch = disp.stdout.match(/Task dispatched:\s*(\S+)/);
+  assert.ok(taskMatch, "Expected task ID from dispatch --spec-file");
+  const taskId = taskMatch[1];
+
+  // 3. list --local --json early return + pull --local
+  const listJson = await execFileAsync(process.execPath, [
+    cliPath,
+    "list",
+    "--local",
+    "--json",
+    "--env",
+    emptyEnv,
+    "--data-dir",
+    dataDir,
+  ]);
+  const parsedTasks = JSON.parse(listJson.stdout);
+  assert.equal(parsedTasks.length, 1);
+  assert.equal(parsedTasks[0].title, "CLI Override Title");
+  assert.equal(parsedTasks[0].priority, "high");
+  assert.deepEqual(parsedTasks[0].attached_files, ["a.md", "b.md"]);
+
+  const storedTask = JSON.parse(
+    await fs.readFile(path.join(dataDir, "tasks", `${taskId}.json`), "utf8")
+  );
+  assert.equal(storedTask.objective, "第一行\n第二行目标");
+  assert.equal(storedTask.instructions, "Spec instructions must survive unset flags");
+  assert.deepEqual(storedTask.contract.required_sections, ["## Summary"]);
+
+  const pullRes = await execFileAsync(process.execPath, [
+    cliPath,
+    "pull",
+    taskId,
+    "--local",
+    "--env",
+    emptyEnv,
+    "--data-dir",
+    dataDir,
+  ]);
+  assert.ok(pullRes.stdout.includes(taskId));
+
+  // 4. Invalid --spec-file must fail fast with non-zero exit
+  const badSpecPath = path.join(tempRoot, "bad-spec.json");
+  await fs.writeFile(badSpecPath, JSON.stringify(["not", "an", "object"]), "utf8");
+  await assert.rejects(
+    execFileAsync(process.execPath, [
+      cliPath,
+      "dispatch",
+      "--local",
+      "--env",
+      emptyEnv,
+      "--data-dir",
+      dataDir,
+      "--spec-file",
+      badSpecPath,
+    ])
+  );
+
+  // 5. Verify all local CLI actions flushed to audit.jsonl (including early-return list paths)
+  const auditEntries = (await fs.readFile(path.join(dataDir, "audit.jsonl"), "utf8"))
+    .trim()
+    .split(/\r?\n/)
+    .map((line) => JSON.parse(line));
+  assert.equal(
+    auditEntries.filter((e) => e.action === "local_cli:list" && e.status === "ok").length,
+    2,
+    "Both empty-list and --json early-return paths must flush audit entries"
+  );
+  assert.ok(auditEntries.some((e) => e.action === "local_cli:dispatch" && e.status === "ok"));
+  assert.ok(auditEntries.some((e) => e.action === "local_cli:pull" && e.status === "ok"));
+});
+
+test("v1.0.1 server.mjs exits cleanly with readable EADDRINUSE diagnostics", async (t) => {
+  const blocker = http.createServer();
+  await new Promise((resolve) => blocker.listen(0, "127.0.0.1", resolve));
+  const occupiedPort = blocker.address().port;
+  t.after(() => new Promise((resolve) => blocker.close(() => resolve())));
+
+  const tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), "gemini-handoff-v101-port-"));
+  const envFile = path.join(tempRoot, ".env");
+  await fs.writeFile(
+    envFile,
+    [
+      `PORT=${occupiedPort}`,
+      "HOST=127.0.0.1",
+      `DATA_DIR=${path.join(tempRoot, "data")}`,
+      "OWNER_PASSPHRASE=port-test-pass",
+      "ADMIN_TOKEN=gb_adm_port_test_0123456789",
+    ].join("\n"),
+    "utf8"
+  );
+
+  await assert.rejects(
+    execFileAsync(process.execPath, [path.join(PROJECT_ROOT, "src", "server.mjs")], {
+      env: {
+        ...process.env,
+        PORT: String(occupiedPort),
+        HOST: "127.0.0.1",
+        DATA_DIR: path.join(tempRoot, "data"),
+        OWNER_PASSPHRASE: "port-test-pass",
+        ADMIN_TOKEN: "gb_adm_port_test_0123456789",
+      },
+    }),
+    (err) => {
+      assert.equal(err.code, 1);
+      assert.match(err.stderr, /port already in use/i);
+      return true;
+    }
+  );
 });

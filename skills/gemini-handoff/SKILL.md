@@ -42,6 +42,12 @@ gemini-handoff dispatch \
   --priority normal
 ```
 
+For multiline instructions, quotes, or strict `contract` definitions (especially in PowerShell/CMD), put the payload in a UTF-8 JSON file and pass `--spec-file`:
+
+```bash
+gemini-handoff dispatch --spec-file ./task-spec.json --account acc1
+```
+
 Paste the printed 1-line `@GeminiHandoff` prompt into Gemini APP so Gemini runs `get_task` -> `claim_task` -> `submit_task_result`.
 
 ## 4. Pull Distilled Result Back

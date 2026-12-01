@@ -16,6 +16,36 @@ const SENSITIVE_KEY_RE = /(token|secret|passphrase|password|authorization|code_v
 const DEFAULT_ADVISORY_SUMMARY_CHARS = 2500;
 
 /**
+ * Derive a canonical cross-plane file lock key from a resolved full path.
+ * @param {string} fullPath
+ * @returns {string}
+ */
+export function makeFileLockKey(fullPath) {
+  const resolved = path.resolve(String(fullPath || ""));
+  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+
+/**
+ * Redact common token/secret values embedded inside arbitrary strings.
+ * @param {string} str
+ * @returns {string}
+ */
+export function redactSecretValues(str) {
+  return String(str)
+    .replace(/(?<![A-Za-z0-9_-])gb_(?:adm|at|rt)_[A-Za-z0-9_-]{12,}/g, "[REDACTED_SECRET]")
+    .replace(/(?<![A-Za-z0-9_-])gb_s_[a-f0-9]{32}(?![a-f0-9])/gi, "[REDACTED_SECRET]")
+    .replace(/(?<![A-Za-z0-9_-])gbk_[A-Za-z0-9._~-]{8,}/g, "[REDACTED_SECRET]")
+    .replace(/(?<![A-Za-z0-9_-])sk-(?:proj-|ant-api\d+-)?[A-Za-z0-9_-]{20,}/g, "[REDACTED_SECRET]")
+    .replace(/(?<![A-Za-z0-9_-])AIza[0-9A-Za-z_-]{35}/g, "[REDACTED_SECRET]")
+    .replace(/(?<![A-Za-z0-9_-])(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{82})/g, "[REDACTED_SECRET]")
+    .replace(/\bBearer\s+[A-Za-z0-9._~+/-]{16,}=*/gi, "Bearer [REDACTED_SECRET]")
+    .replace(
+      /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/g,
+      "[REDACTED_PRIVATE_KEY]"
+    );
+}
+
+/**
  * Error thrown when a harness guardrail policy blocks an operation.
  */
 export class PolicyError extends Error {
@@ -148,10 +178,10 @@ export function sanitizeForAudit(value, depth = 0) {
         chars: value.length,
         bytes: Buffer.byteLength(value, "utf8"),
         sha256_prefix: sha256Hex(value).slice(0, 12),
-        preview: `${value.slice(0, 80)}...`,
+        preview: `${redactSecretValues(value.slice(0, 320)).slice(0, 80)}...`,
       };
     }
-    return value;
+    return redactSecretValues(value);
   }
   if (typeof value === "number" || typeof value === "boolean") {
     return value;
@@ -224,7 +254,7 @@ export class AuditLogger {
       ...(entry.duration_ms !== undefined ? { duration_ms: Math.max(0, Math.round(entry.duration_ms)) } : {}),
       ...(entry.args !== undefined ? { args: sanitizeForAudit(entry.args) } : {}),
       ...(entry.result !== undefined ? { result: sanitizeForAudit(entry.result) } : {}),
-      ...(entry.error ? { error: String(entry.error).slice(0, 500) } : {}),
+      ...(entry.error ? { error: redactSecretValues(String(entry.error)).slice(0, 500) } : {}),
     };
 
     this._metrics.total_events += 1;
@@ -573,8 +603,13 @@ export class SnapshotStore {
       };
     };
 
+    const preResolved = await resolveSandboxedPath(filesRoot, relPath, {
+      allowRoot: false,
+      mustExist: false,
+    });
+
     if (fileLock) {
-      return fileLock.withLock(`${metaAccount}:${relPath}`, executeRestore);
+      return fileLock.withLock(makeFileLockKey(preResolved.fullPath), executeRestore);
     }
     return executeRestore();
   }

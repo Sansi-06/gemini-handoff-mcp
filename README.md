@@ -92,7 +92,7 @@ Pick either option to tunnel `127.0.0.1:8787`:
    - **Direct path-key URL (no OAuth popup)**: Set `MCP_ACCOUNT_KEYS=acc1:your-long-secret` in `.env`, enter `https://<your-domain>/mcp/u/your-long-secret`, and choose **No authentication**.
 
 > **Time-saving tip (skip typing `@MCP` every time)**:  
-> Consumer Gemini APP enforces turn-based security — an external MCP cannot wake up an idle chat without a user message (this project intentionally avoids browser DOM auto-click scripts). Create a dedicated **Gem** with instructions like: *"Whenever I say `go`, call `list_tasks` / `get_task`, `claim_task` the highest-priority task, complete it, and call `submit_task_result`."* Then opening the Gem and typing **`go`** starts the workflow immediately.
+> Consumer Gemini APP enforces turn-based security — an external MCP cannot wake up an idle chat without a user message (this project intentionally avoids browser DOM auto-click scripts). Create a reusable custom instruction / Gem / Gemini Skill in Gemini APP (depending on your account's current entry point) with instructions like: *"Whenever I say `go`, call `list_tasks` / `get_task`, `claim_task` the highest-priority task, complete it, and call `submit_task_result`."* Then opening it and typing **`go`** starts the workflow immediately.
 
 ---
 

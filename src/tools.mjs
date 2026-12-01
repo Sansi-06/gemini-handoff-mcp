@@ -6,6 +6,7 @@ import {
   checkWriteAllowed,
   createUnifiedDiffPreview,
   inspectMounts,
+  makeFileLockKey,
   resolveBucketPath,
   resolveTaskAttachmentManifest,
   verifyDeliverable,
@@ -613,11 +614,19 @@ function buildSearchMatcher(query, { isRegex = false, caseSensitive = false } = 
  *   config: Record<string, any>,
  *   audit?: import("./harness.mjs").AuditLogger,
  *   snapshots?: import("./harness.mjs").SnapshotStore,
+ *   fileLock?: import("./store.mjs").AsyncKeyLock,
  *   getSessionSummary?: () => Record<string, any>
  * }} deps
  */
-export function createToolRegistry({ store, config, audit, snapshots, getSessionSummary }) {
-  const fileLock = new AsyncKeyLock();
+export function createToolRegistry({
+  store,
+  config,
+  audit,
+  snapshots,
+  fileLock: sharedFileLock,
+  getSessionSummary,
+}) {
+  const fileLock = sharedFileLock || new AsyncKeyLock();
   const maxWriteBytes = config.maxWriteBytes || 2 * 1024 * 1024;
 
   const readOnlyAnnotations = (title) => ({
@@ -1248,7 +1257,7 @@ export function createToolRegistry({ store, config, audit, snapshots, getSession
         });
         checkWriteAllowed(preResolved.relPath, config, { taskContract });
 
-        return fileLock.withLock(`${ctx.account}:${preResolved.relPath}`, async () => {
+        return fileLock.withLock(makeFileLockKey(preResolved.fullPath), async () => {
           const resolved = await resolveSandboxedPath(tenantFilesRoot, preResolved.relPath, {
             allowRoot: false,
             mustExist: false,
@@ -1891,7 +1900,7 @@ export function createToolRegistry({ store, config, audit, snapshots, getSession
         });
         checkWriteAllowed(preResolved.relPath, config, { taskContract });
 
-        return fileLock.withLock(`${ctx.account}:${preResolved.relPath}`, async () => {
+        return fileLock.withLock(makeFileLockKey(preResolved.fullPath), async () => {
           const resolved = await resolveSandboxedPath(tenantFilesRoot, preResolved.relPath, {
             allowRoot: false,
             mustExist: true,

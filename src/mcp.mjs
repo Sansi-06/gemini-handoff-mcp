@@ -19,6 +19,7 @@ const SERVER_INSTRUCTIONS = [
   "3. When modifying existing files in FILES_ROOT, prefer `edit_file` with `expected_sha256` from `read_file` (or `dry_run=true`) instead of full rewrites; automatic pre-write snapshots enable rollback via `list_file_snapshots` / `restore_file_snapshot`.",
   "4. Finish with `submit_task_result` (concise high-signal `summary` + full Markdown `content` + verified `artifacts`) and inspect the returned `verification` report.",
   "5. NOTES_ROOT / NOTE_MOUNTS and REPOS_ROOT / REPO_MOUNTS are strictly read-only.",
+  "6. Never retry the exact same failing tool call with identical arguments; inspect the returned error first or use `checkpoint_task` (`status='needs_input'`) to report blockers.",
 ].join(" ");
 
 const MCP_RESOURCES = [
@@ -53,7 +54,7 @@ const MCP_PROMPTS = [
   {
     name: "workspace_briefing",
     description:
-      "Inspect current Gemini Bridge harness guardrails, mounted repos/notes, and pending queue items.",
+      "Inspect current Gemini Handoff harness guardrails, mounted repos/notes, and pending queue items.",
     arguments: [],
   },
 ];
@@ -101,10 +102,11 @@ function negotiateVersion(requested) {
  *   oauth: import("./oauth.mjs").OAuthManager,
  *   config: Record<string, any>,
  *   audit?: import("./harness.mjs").AuditLogger,
- *   snapshots?: import("./harness.mjs").SnapshotStore
+ *   snapshots?: import("./harness.mjs").SnapshotStore,
+ *   fileLock?: import("./store.mjs").AsyncKeyLock
  * }} deps
  */
-export function createMcpHandler({ store, oauth, config, audit, snapshots }) {
+export function createMcpHandler({ store, oauth, config, audit, snapshots, fileLock }) {
   const sessions = new Map();
   const sessionTtlMs = config.sessionTtlMs ?? DEFAULT_SESSION_TTL_MS;
   const zeroCallSessionTtlMs = config.zeroCallSessionTtlMs ?? DEFAULT_ZERO_CALL_SESSION_TTL_MS;
@@ -177,6 +179,7 @@ export function createMcpHandler({ store, oauth, config, audit, snapshots }) {
     config,
     audit,
     snapshots,
+    fileLock,
     getSessionSummary,
   });
 
@@ -382,7 +385,7 @@ export function createMcpHandler({ store, oauth, config, audit, snapshots }) {
             : `1. Call list_tasks(status="pending") to select a task, then call get_task(task_id) and inspect its contract and attachment_manifest.`;
           return {
             response: rpcResult(msg.id, {
-              description: "Deterministic task execution workflow for Gemini Bridge",
+              description: "Deterministic task execution workflow for Gemini Handoff",
               messages: [
                 {
                   role: "user",
@@ -405,7 +408,7 @@ export function createMcpHandler({ store, oauth, config, audit, snapshots }) {
         if (promptName === "workspace_briefing") {
           return {
             response: rpcResult(msg.id, {
-              description: "Inspect Gemini Bridge workspace state",
+              description: "Inspect Gemini Handoff workspace state",
               messages: [
                 {
                   role: "user",

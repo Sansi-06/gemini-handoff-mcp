@@ -1,6 +1,6 @@
 {
   "name": "gemini-handoff-mcp",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Zero-dependency Streamable HTTP MCP control-plane and execution-plane handoff harness bridging Google Gemini APP with local coding agents (Antigravity, Claude Code, Codex, Cursor).",
   "type": "module",
   "main": "src/server.mjs",
@@ -21,6 +21,7 @@
     "Dockerfile",
     "docker-compose.yml",
     "LICENSE",
+    "CHANGELOG.md",
     "README.md",
     "README.zh-CN.md",
     "SECURITY.md"
