@@ -22,9 +22,11 @@
     "docker-compose.yml",
     "LICENSE",
     "CHANGELOG.md",
+    "CHANGELOG.zh-CN.md",
     "README.md",
     "README.zh-CN.md",
-    "SECURITY.md"
+    "SECURITY.md",
+    "SECURITY.zh-CN.md"
   ],
   "scripts": {
     "start": "node src/server.mjs",

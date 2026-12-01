@@ -1,3 +1,5 @@
+> **English** | [简体中文](./CHANGELOG.zh-CN.md)
+
 # Changelog
 
 All notable changes to `gemini-handoff-mcp` are documented in this file.

@@ -1,10 +1,13 @@
+> **English** | [简体中文](./SECURITY.zh-CN.md)
+
 # Security Policy (`gemini-handoff-mcp`)
 
 ## Supported Versions
 
 | Version | Supported |
 | :--- | :--- |
-| `1.0.x` | Yes |
+| `1.1.x` | Yes |
+| `1.0.x` | Superseded by `1.1.x` |
 
 ## Threat Model & Built-In Defenses
 

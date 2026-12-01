@@ -163,7 +163,7 @@ gemini-handoff pull <proposed_task_id>
 3. **Review cloud deliverables before executing commands**: `gemini-handoff pull` wraps stdout output in randomized `<<<UNTRUSTED_REMOTE_ARTIFACT_BEGIN nonce=...>>>` boundaries to reduce second-order prompt injection risk; always inspect pulled reports before running suggested shell commands.
 4. **Account isolation**: `TENANT_ISOLATION=true` is enabled by default so different account keys stay isolated in separate queues, files, and snapshots.
 
-See [SECURITY.md](./SECURITY.md) for the full threat model.
+See [SECURITY.md](./SECURITY.md) ([中文](./SECURITY.zh-CN.md)) for the full threat model, [docs/architecture-note.md](./docs/architecture-note.md) ([中文](./docs/architecture-note.zh-CN.md)) for the design background, and [CHANGELOG.md](./CHANGELOG.md) ([中文](./CHANGELOG.zh-CN.md)) for release notes.
 
 ---
 

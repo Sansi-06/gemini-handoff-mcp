@@ -165,7 +165,7 @@ gemini-handoff pull <proposed_task_id>
 3. **云端报告先看再执行**：Gemini 从公网检索回来的内容或 `propose_task` 提案，在本地落地执行前请先人工核对，不要盲目直接运行其中的命令。
 4. **多账号仅作工作区隔离**：默认 `TENANT_ISOLATION=true` 会把不同账号的文件和任务隔开，请勿用于多账号规避配额。
 
-详细威胁模型与安全设计见 [SECURITY.md](./SECURITY.md)。
+详细威胁模型与安全设计见 [SECURITY.zh-CN.md](./SECURITY.zh-CN.md)（[English](./SECURITY.md)），架构设计背景见 [docs/architecture-note.zh-CN.md](./docs/architecture-note.zh-CN.md)（[English](./docs/architecture-note.md)），版本更新记录见 [CHANGELOG.zh-CN.md](./CHANGELOG.zh-CN.md)（[English](./CHANGELOG.md)）。
 
 ---
 

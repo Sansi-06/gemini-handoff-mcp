@@ -8,6 +8,8 @@ description: >-
 
 # Gemini Handoff Workflow
 
+> **English** | [简体中文说明](./README.zh-CN.md)
+
 Use this skill to separate **Control Plane (Cloud Gemini APP: Deep Research, Pro Thinking, Native Voice & Image Suite)** from **Data Plane (Local Coding Agent: file edits, tests, git, terminal execution)**.
 
 > **Prerequisite**: Install `gemini-handoff` globally (`npm link` inside the repo) or invoke via `node <path-to-repo>/cli/handoff-cli.mjs`.
