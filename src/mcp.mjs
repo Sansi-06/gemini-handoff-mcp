@@ -24,14 +24,14 @@ const SERVER_INSTRUCTIONS = [
 
 const MCP_RESOURCES = [
   {
-    uri: "bridge://harness/status",
+    uri: "handoff://harness/status",
     name: "Harness & Workspace Status",
     description:
       "Live snapshot of Gemini Handoff guardrails, queue counts, available repos/mounts/notes/files, and telemetry.",
     mimeType: "application/json",
   },
   {
-    uri: "bridge://tasks/queue",
+    uri: "handoff://tasks/queue",
     name: "Active Task Queue",
     description: "Current pending, in_progress, and needs_input tasks awaiting action.",
     mimeType: "application/json",
@@ -316,7 +316,7 @@ export function createMcpHandler({ store, oauth, config, audit, snapshots, fileL
           return { response: rpcError(msg.id, -32602, "Invalid params: 'uri' must be a string") };
         }
         const startMs = Date.now();
-        if (uri === "bridge://harness/status") {
+        if (uri === "handoff://harness/status") {
           const isAdmin = reqContext.authMode === "admin";
           const scopedAccount = isAdmin || config?.tenantIsolation === false ? "" : reqContext.account;
           const status = await registry.buildWorkspaceStatus({
@@ -345,7 +345,7 @@ export function createMcpHandler({ store, oauth, config, audit, snapshots, fileL
             }),
           };
         }
-        if (uri === "bridge://tasks/queue") {
+        if (uri === "handoff://tasks/queue") {
           const isAdmin = reqContext.authMode === "admin";
           const scopedAccount = isAdmin || config?.tenantIsolation === false ? "" : reqContext.account;
           const queue = await store.getQueueStats({ account: scopedAccount });

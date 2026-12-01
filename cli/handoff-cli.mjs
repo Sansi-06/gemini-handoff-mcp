@@ -81,7 +81,7 @@ function resolveCliSettings(flags) {
 
   return {
     envFilePath,
-    bridgeUrl: String(flags.url || getVar("BRIDGE_URL", "http://127.0.0.1:8787")).replace(/\/+$/, ""),
+    handoffUrl: String(flags.url || getVar("HANDOFF_URL", "http://127.0.0.1:8787")).replace(/\/+$/, ""),
     adminToken: String(getVar("ADMIN_TOKEN", "")).trim(),
     dataDir,
     auditLogFile: path.join(dataDir, "audit.jsonl"),
@@ -106,7 +106,7 @@ function encodeSyncRelPath(relPath) {
 }
 
 /**
- * Perform an authenticated HTTP request against the remote Bridge server.
+ * Perform an authenticated HTTP request against the remote Handoff server.
  */
 async function apiRequest(
   settings,
@@ -129,7 +129,7 @@ async function apiRequest(
     headers["Content-Type"] = "text/plain; charset=utf-8";
   }
 
-  const res = await fetch(`${settings.bridgeUrl}${endpointPath}`, {
+  const res = await fetch(`${settings.handoffUrl}${endpointPath}`, {
     method,
     headers,
     body: body !== undefined ? (bodyIsJson ? JSON.stringify(body) : body) : undefined,
@@ -171,7 +171,7 @@ async function cmdInitEnv(flags, settings) {
       "STATIC_OAUTH_CLIENT_SECRET=",
       "ALLOWED_REDIRECT_URIS=",
       "",
-      "BRIDGE_URL=http://127.0.0.1:8787",
+      "HANDOFF_URL=http://127.0.0.1:8787",
       "",
       "# Security hardening defaults",
       "# ADMIN_PORT=8788",
@@ -703,7 +703,7 @@ Commands:
 
 Global flags:
   --env <path>    Override .env path
-  --url <url>     Override BRIDGE_URL
+  --url <url>     Override HANDOFF_URL
 `);
 }
 

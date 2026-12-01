@@ -6,7 +6,7 @@
 
 另一边，很多开发者手机和浏览器里都开着 Google Gemini APP。哪怕只用免费额度，网页端和客户端给出来的长上下文吞吐、深度搜索与高阶规划能力，都比本地免费档位宽裕得多。麻烦的地方在于，网页里的 Gemini 碰不到你硬盘上的代码，也敲不了终端命令。于是大家习惯了最笨的办法，把十几段源码一段一段复制到网页里问方案，等网页吐出几千字建议，再人肉贴回本地编辑器里逐行改。
 
-我做 `gemini-bridge-mcp` 这件事，起初就是想把这段来回复制粘贴的活砍掉。思路很朴素，让云端 Gemini APP 专门负责想清楚怎么做，让本地的 Antigravity 专门负责读文件、改代码、跑测试。
+我做 `gemini-handoff-mcp` 这件事，起初就是想把这段来回复制粘贴的活砍掉。思路很朴素，让云端 Gemini APP 专门负责想清楚怎么做，让本地的 Antigravity 专门负责读文件、改代码、跑测试。
 
 ## 二、为什么放弃浏览器模拟，改走官方连接器
 
@@ -22,9 +22,9 @@ GitHub 上其实早就有不少把本地编程工具连到 Gemini 网页版的�
 
 这套桥接工具在仓库里拆出了两条清晰的通路。
 
-第一条是本地往云端派活。在 Antigravity 准备处理复杂调研或大范围重构之前，先通过命令行 `gemini-bridge push-repo` 把项目目录同步到中转沙箱。接着用 `gemini-bridge dispatch` 建一张任务单，写明目标、约束和希望拿到的文档结构。命令行会生成一段简短提示词，贴进 Gemini APP 以后，云端模型先调用 `get_task` 和 `claim_task` 把任务锁住，再按需调用 `list_repo_tree`、`search_repo_code` 和 `read_repo_file` 按行翻看源码。分析完成后，它调用 `submit_task_result` 交回一份精简摘要和一份完整报告。最后本地 Antigravity 跑一条 `gemini-bridge pull`，只花很少的本地上下文读完摘要，就能照着高阶方案动手改文件、跑测试。
+第一条是本地往云端派活。在 Antigravity 准备处理复杂调研或大范围重构之前，先通过命令行 `gemini-handoff push-repo` 把项目目录同步到中转沙箱。接着用 `gemini-handoff dispatch` 建一张任务单，写明目标、约束和希望拿到的文档结构。命令行会生成一段简短提示词，贴进 Gemini APP 以后，云端模型先调用 `get_task` 和 `claim_task` 把任务锁住，再按需调用 `list_repo_tree`、`search_repo_code` 和 `read_repo_file` 按行翻看源码。分析完成后，它调用 `submit_task_result` 交回一份精简摘要和一份完整报告。最后本地 Antigravity 跑一条 `gemini-handoff pull`，只花很少的本地上下文读完摘要，就能照着高阶方案动手改文件、跑测试。
 
-第二条路是反过来走的，从手机往电脑派活。平时出门在外，在手机端 Gemini APP 里聊出一个新功能拆解，只要让它调用 `propose_task`，这份方案和建议步骤就会写进中转队列，标成待审核提案。等回到工位打开电脑，本地跑一句 `gemini-bridge proposals`，就能把路上聊出来的方案直接拉下来落地。
+第二条路是反过来走的，从手机往电脑派活。平时出门在外，在手机端 Gemini APP 里聊出一个新功能拆解，只要让它调用 `propose_task`，这份方案和建议步骤就会写进中转队列，标成待审核提案。等回到工位打开电脑，本地跑一句 `gemini-handoff proposals`，就能把路上聊出来的方案直接拉下来落地。
 
 为了避开部分账号接入远程 MCP 时在动态 OAuth 注册环节容易卡住的问题，服务端除了完整实现 OAuth 2.1、PKCE 和 RFC 7591 动态注册之外，还留了一条多账号专属密钥通道 `/mcp/u/<key>`。在 Connected Apps 里填入对应路径并选无鉴权模式就能直连，服务端用恒定时间比对校验密钥，同时把不同账号的任务和审计日志隔离开。
 

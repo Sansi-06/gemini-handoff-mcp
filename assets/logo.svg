@@ -18,19 +18,19 @@
     </linearGradient>
   </defs>
 
-  <!-- Left Bridge Link: Google Blue (#4285F4) & Google Green (#34A853) -->
+  <!-- Left Handoff Portal: Google Blue (#4285F4) & Google Green (#34A853) -->
   <g clip-path="url(#leftPortal)">
     <rect x="0" y="0" width="256" height="256" fill="#4285F4"/>
     <rect x="0" y="256" width="256" height="256" fill="#34A853"/>
   </g>
 
-  <!-- Right Bridge Link: Google Red (#EA4335) & Google Yellow (#FBBC04) -->
+  <!-- Right Handoff Portal: Google Red (#EA4335) & Google Yellow (#FBBC04) -->
   <g clip-path="url(#rightPortal)">
     <rect x="256" y="0" width="256" height="256" fill="#EA4335"/>
     <rect x="256" y="256" width="256" height="256" fill="#FBBC04"/>
   </g>
 
-  <!-- Central Gemini 4-Point Sparkle Bridging Both Portals (Exact circular astroid r=94 + G1 round tips) -->
+  <!-- Central Gemini 4-Point Sparkle Connecting Both Portals (Exact circular astroid r=94 + G1 round tips) -->
   <path d="M 256 148
            A 96 96 0 0 0 364 256
            A 96 96 0 0 0 256 364

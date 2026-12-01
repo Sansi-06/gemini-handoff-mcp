@@ -1034,7 +1034,7 @@ export function createToolRegistry({
     {
       name: "propose_task",
       description:
-        "Submit an architectural proposal, design specification, or research roadmap initiated in Gemini APP back to the Bridge queue for Antigravity to review and implement.",
+        "Submit an architectural proposal, design specification, or research roadmap initiated in Gemini APP back to the Handoff queue for Antigravity to review and implement.",
       annotations: {
         title: "Propose Task / Implementation Plan",
         readOnlyHint: false,
@@ -1108,7 +1108,7 @@ export function createToolRegistry({
               tags: res.tags,
               result_file: `${res.id}.result.md`,
               message:
-                "Proposal registered successfully in the Bridge queue. When the user opens Antigravity, it can inspect this proposal and proceed with implementation.",
+                "Proposal registered successfully in the Handoff queue. When the user opens Antigravity, it can inspect this proposal and proceed with implementation.",
             },
             null,
             2

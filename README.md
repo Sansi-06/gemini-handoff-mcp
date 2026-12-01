@@ -26,7 +26,7 @@
 
 People using **Google Gemini APP** (Deep Research, Pro reasoning, mobile voice) hit an obvious gap: Gemini in the browser or on your phone cannot see your local code or notes, while local coding agents (Antigravity, Claude Code, Codex, Cursor) can edit files and run tests but can't pick up ideas and research straight from your Gemini APP sessions.
 
-**Gemini Handoff MCP** bridges both sides with 4 priorities:
+**Gemini Handoff MCP** connects both sides with 4 priorities:
 1. **Zero dependencies, zero setup bloat**: Pure Node.js >= 22. No `npm install`, runs in two commands.
 2. **Read-only code safety + auto-snapshots on writes**: Mounted repositories and notes are strictly read-only with `.env`, private keys, and `node_modules` automatically blocked. Workspace edits enforce `sha256` conflict checks (`dry_run` supported) and save pre-write snapshots so mistakes roll back cleanly.
 3. **Two-way async task handoff (mobile ↔ desktop)**: Dispatch scoped research tasks from your terminal to Gemini APP, or brainstorm on your phone and call `propose_task` so your local coding agent can `pull` the work item when you're back at your desk.
@@ -38,7 +38,7 @@ People using **Google Gemini APP** (Deep Research, Pro reasoning, mobile voice) 
 | :--- | :--- | :--- | :--- |
 | **Local CLI calling Gemini** | `pal-mcp-server`, `gemini-mcp-tool` | Works from desktop terminals only; **unusable from mobile Gemini APP** | Reversed flow: puts Gemini APP (mobile/web) in the driver's seat |
 | **Browser extensions / cookie scrapers** | `MCP-SuperAssistant`, `Gemini-API` | Desktop-only, breaks when Google changes DOM, cookie scraping risks bans | **Official Custom Apps protocol** (standard-compatible, untested on other clients), mobile-ready, zero DOM hacks |
-| **All-in-one desktop control bags** | `gemini-antigravity-bridge` | Bundles dozens of unrelated desktop/camera/UI tools with weak guardrails | **Focused 20-tool surface**: read-only mounts, `sha256` edit checks, auto-rollback snapshots |
+| **All-in-one desktop control bags** | `Desktop UI automation MCPs` | Bundles dozens of unrelated desktop/camera/UI tools with weak guardrails | **Focused 20-tool surface**: read-only mounts, `sha256` edit checks, auto-rollback snapshots |
 | **Generic remote filesystem MCP** | Filesystem MCP + proxy | File I/O only; no task queue, mobile proposals, or agent handoff workflow | Built specifically for **safe async task handoff** with a CLI, Agent Skill, and boundary protection |
 
 > **Why is a public HTTPS URL required?**  

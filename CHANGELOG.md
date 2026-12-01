@@ -2,6 +2,16 @@
 
 All notable changes to `gemini-handoff-mcp` are documented in this file.
 
+## [1.1.0] - 2026-12-01
+
+### Breaking Naming Standardization
+- **Complete `handoff` Standardization**: Removed all pre-rename legacy identifiers across runtime, CLI, MCP resources, tests, license, and documentation:
+  - Environment & config (`src/config.mjs`, `cli/handoff-cli.mjs`, `.env.example`): renamed `HANDOFF_URL` (`handoffUrl`) as the canonical remote CLI target variable.
+  - Server factory (`src/server.mjs`): renamed exported factory function to `createHandoffServer()`.
+  - MCP resource URIs (`src/mcp.mjs`): standardized resource URIs to `handoff://harness/status` and `handoff://tasks/queue`.
+  - Tool & documentation cleanup (`src/tools.mjs`, `LICENSE`, `assets/logo.svg`, `README.md`, `README.zh-CN.md`, `docs/architecture-note.md`): unified remaining project branding to `gemini-handoff-mcp` / `Handoff queue`.
+- **Removed Legacy Artifacts**: Deleted the pre-rename CLI alias wrapper and legacy technical paper files, keeping `docs/architecture-note.md`.
+
 ## [1.0.1] - 2026-12-01
 
 ### Security & Reliability
@@ -19,12 +29,12 @@ All notable changes to `gemini-handoff-mcp` are documented in this file.
   - Updated `init-env` and `printHelp` to document `--spec-file`, HTTP-only sync commands, and hardening env vars.
 - **Startup & MCP Instructions (`src/server.mjs`, `src/mcp.mjs`)**:
   - Added `error` listeners with clear `EADDRINUSE` diagnostics for both MCP and Admin servers (closing the primary server if Admin fails to bind).
-  - Added anti-retry-loop guidance to `SERVER_INSTRUCTIONS` and standardized remaining `"Gemini Bridge"` strings to `"Gemini Handoff"`.
+  - Added anti-retry-loop guidance to `SERVER_INSTRUCTIONS` and standardized remaining pre-rename strings to `"Gemini Handoff"`.
 
 ### Documentation & Repository Hygiene
 - Updated `.env.example` with `REPO_MOUNTS`, `NOTE_MOUNTS`, `OWNER_PASSPHRASES`, `MCP_ACCOUNT_KEYS`, `READ_ONLY_MODE`, and `WRITE_ALLOWED_PREFIXES`.
 - Updated `README.md`, `README.zh-CN.md`, and `skills/gemini-handoff/SKILL.md` (clarifying cloud Gemini APP custom-instruction/Gem/Skill entry points vs local agent skills, and documenting `--spec-file`).
-- Removed obsolete legacy bridge systemd unit file (superseded by `deploy/gemini-handoff.service`).
+- Removed obsolete legacy systemd unit file (superseded by `deploy/gemini-handoff.service`).
 - Expanded `tests/integration.test.mjs` with regression tests covering cross-plane locking, Admin API snapshots/auditing/read-only enforcement, secret value redaction, CLI `--spec-file` & `--local` audit flushing, and server `EADDRINUSE` handling.
 
 ## [1.0.0] - 2026-11-26

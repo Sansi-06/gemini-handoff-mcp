@@ -156,7 +156,7 @@ function enforceOrigin(req, res, config, pathname = "") {
  * Create the Gemini Handoff HTTP server without binding until caller invokes `.listen()`.
  * @param {Record<string, any>} [configOrOverrides]
  */
-export function createBridgeServer(configOrOverrides = {}) {
+export function createHandoffServer(configOrOverrides = {}) {
   const isFullConfig =
     configOrOverrides &&
     typeof configOrOverrides === "object" &&
@@ -309,7 +309,7 @@ const isMain =
   path.resolve(fileURLToPath(import.meta.url)) === path.resolve(process.argv[1]);
 
 if (isMain) {
-  const { server, adminServer, config } = createBridgeServer();
+  const { server, adminServer, config } = createHandoffServer();
   const onListenError = (label, host, port, otherServer = null) => (err) => {
     if (err?.code === "EADDRINUSE") {
       console.error(

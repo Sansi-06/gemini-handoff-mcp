@@ -16,7 +16,7 @@ import {
   sanitizeForAudit,
 } from "../src/harness.mjs";
 import { sha256Hex } from "../src/security.mjs";
-import { createBridgeServer } from "../src/server.mjs";
+import { createHandoffServer } from "../src/server.mjs";
 
 const execFileAsync = promisify(execFile);
 
@@ -154,8 +154,8 @@ async function runAuthorizeRoundtrip({
   return code;
 }
 
-test("gemini-bridge-mcp end-to-end OAuth, MCP tools, security sandbox, and CLI", async (t) => {
-  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "gemini-bridge-test-"));
+test("gemini-handoff-mcp end-to-end OAuth, MCP tools, security sandbox, and CLI", async (t) => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "gemini-handoff-test-"));
   const dataDir = path.join(tmpDir, "data");
   const outsideFile = path.join(tmpDir, "outside-secret.txt");
   await fs.writeFile(outsideFile, "TOP_SECRET_OUTSIDE_SANDBOX", "utf8");
@@ -166,7 +166,7 @@ test("gemini-bridge-mcp end-to-end OAuth, MCP tools, security sandbox, and CLI",
     "acc1:gbk_test_key_acc1_abcdef,acc2:gbk_test_key_acc2_ghijkl,acc3:gbk_test_key_acc3_mnopqr";
   const adminToken = "test-admin-token-xyz";
 
-  const { server, config } = createBridgeServer({
+  const { server, config } = createHandoffServer({
     skipDotEnv: true,
     host: "127.0.0.1",
     port: 0,
@@ -270,7 +270,7 @@ test("gemini-bridge-mcp end-to-end OAuth, MCP tools, security sandbox, and CLI",
   assert.ok(authMeta.code_challenge_methods_supported.includes("S256"));
 
   // 4. RFC 7591 Dynamic Client Registration
-  const redirectUri = "https://oauth-redirect.googleusercontent.com/r/gemini-bridge-test";
+  const redirectUri = "https://oauth-redirect.googleusercontent.com/r/gemini-handoff-test";
   const regRes = await fetch(`${baseUrl}/oauth/register`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -720,10 +720,10 @@ test("gemini-bridge-mcp end-to-end OAuth, MCP tools, security sandbox, and CLI",
   assert.equal(toolNames.some((n) => n.includes("write_repo")), false);
 
   // 9. CLI subprocess test against running server
-  const cliPath = path.join(PROJECT_ROOT, "cli", "bridge-cli.mjs");
+  const cliPath = path.join(PROJECT_ROOT, "cli", "handoff-cli.mjs");
   const cliEnv = {
     ...process.env,
-    BRIDGE_URL: baseUrl,
+    HANDOFF_URL: baseUrl,
     ADMIN_TOKEN: adminToken,
     DATA_DIR: dataDir,
   };
@@ -732,7 +732,7 @@ test("gemini-bridge-mcp end-to-end OAuth, MCP tools, security sandbox, and CLI",
   assert.match(healthCli.stdout, /"ok":\s*true/);
 
   const localUploadSrc = path.join(tmpDir, "cli-upload.md");
-  await fs.writeFile(localUploadSrc, "# CLI Upload\nHello Bridge\n", "utf8");
+  await fs.writeFile(localUploadSrc, "# CLI Upload\nHello Handoff\n", "utf8");
   const pushCli = await execFileAsync(
     process.execPath,
     [cliPath, "push-file", localUploadSrc, "cli/uploaded.md"],
@@ -1297,12 +1297,12 @@ test("gemini-bridge-mcp end-to-end OAuth, MCP tools, security sandbox, and CLI",
 });
 
 test("P0/P1 security hardening: tenant isolation, annotations, state machine, Origin 403, ADMIN_PORT, and snapshots", async (t) => {
-  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "gemini-bridge-p0-"));
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "gemini-handoff-p0-"));
   const dataDir = path.join(tmpDir, "data");
   const adminToken = "p0-admin-token-secret";
   const mcpAccountKeys = "acc1:gbk_p0_acc1_11111111,acc2:gbk_p0_acc2_22222222";
 
-  const { server, adminServer, audit, snapshots } = createBridgeServer({
+  const { server, adminServer, audit, snapshots } = createHandoffServer({
     skipDotEnv: true,
     host: "127.0.0.1",
     port: 0,
@@ -1319,8 +1319,8 @@ test("P0/P1 security hardening: tenant isolation, annotations, state machine, Or
     maxSessions: 16,
   });
 
-  assert.ok(audit, "Expected AuditLogger to be wired into createBridgeServer");
-  assert.ok(snapshots, "Expected SnapshotStore to be wired into createBridgeServer");
+  assert.ok(audit, "Expected AuditLogger to be wired into createHandoffServer");
+  assert.ok(snapshots, "Expected SnapshotStore to be wired into createHandoffServer");
 
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   await new Promise((resolve) => adminServer.listen(0, "127.0.0.1", resolve));
@@ -1601,7 +1601,7 @@ test("P0/P1 security hardening: tenant isolation, annotations, state machine, Or
 
   // CLI push-file & pull-file with --account acc2 targeting adminBase (via primary handoff-cli.mjs entrypoint)
   const cliPath = path.join(PROJECT_ROOT, "cli", "handoff-cli.mjs");
-  const cliP0Env = { ...process.env, BRIDGE_URL: adminBase, ADMIN_TOKEN: adminToken, DATA_DIR: dataDir };
+  const cliP0Env = { ...process.env, HANDOFF_URL: adminBase, ADMIN_TOKEN: adminToken, DATA_DIR: dataDir };
   const acc2UploadSrc = path.join(tmpDir, "acc2-brief.md");
   await fs.writeFile(acc2UploadSrc, "# Acc2 Only Brief\n", "utf8");
   await execFileAsync(
@@ -1646,7 +1646,7 @@ test("P0/P1 security hardening: tenant isolation, annotations, state machine, Or
         jsonrpc: "2.0",
         id: 19,
         method: "resources/read",
-        params: { uri: "bridge://harness/status" },
+        params: { uri: "handoff://harness/status" },
       })
     ).json.result.contents[0].text
   );
@@ -1660,7 +1660,7 @@ test("P0/P1 security hardening: tenant isolation, annotations, state machine, Or
         jsonrpc: "2.0",
         id: 20,
         method: "resources/read",
-        params: { uri: "bridge://tasks/queue" },
+        params: { uri: "handoff://tasks/queue" },
       })
     ).json.result.contents[0].text
   );
@@ -1698,7 +1698,7 @@ test("P0/P1 security hardening: tenant isolation, annotations, state machine, Or
 });
 
 test("OAuth tunnel same-origin without PUBLIC_BASE_URL, SnapshotStore per-account pruning, and Session TTL/LRU", async (t) => {
-  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "gemini-bridge-lru-"));
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "gemini-handoff-lru-"));
   const dataDir = path.join(tmpDir, "data");
   const adminToken = "lru-admin-token-secret";
   const mcpAccountKeys = "acc1:gbk_lru_acc1_11111111,acc2:gbk_lru_acc2_22222222";
@@ -1713,7 +1713,7 @@ test("OAuth tunnel same-origin without PUBLIC_BASE_URL, SnapshotStore per-accoun
     adminToken,
     snapshotRetention: 2,
   });
-  const { server } = createBridgeServer({
+  const { server } = createHandoffServer({
     ...baseCfg,
     zeroCallSessionTtlMs: 40,
     sessionTtlMs: 2000,
@@ -1915,7 +1915,7 @@ test("v1.0.1 Admin API cross-plane fileLock, snapshots, audit logging, and READ_
     allowedOrigins: "https://gemini.google.com",
   });
 
-  const { server, snapshots, audit, fileLock } = createBridgeServer(config);
+  const { server, snapshots, audit, fileLock } = createHandoffServer(config);
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   const address = server.address();
   const baseUrl = `http://127.0.0.1:${address.port}`;

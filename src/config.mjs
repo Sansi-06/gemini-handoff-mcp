@@ -604,7 +604,7 @@ export function loadConfig(overrides = {}) {
     oauthMaxFailedAuth,
     repoMounts,
     noteMounts,
-    bridgeUrl: String(pick("BRIDGE_URL", "bridgeUrl", "http://127.0.0.1:8787"))
+    handoffUrl: String(pick("HANDOFF_URL", "handoffUrl", "http://127.0.0.1:8787"))
       .trim()
       .replace(/\/+$/, ""),
   };
