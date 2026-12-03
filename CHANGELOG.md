@@ -4,6 +4,24 @@
 
 All notable changes to `gemini-handoff-mcp` are documented in this file.
 
+## [1.2.0] - 2026-12-03
+
+### Compact 6-Tool Architecture & Hard Byte Budgets
+- **20 Tools Consolidated into 6 Batched Compound Tools (`src/tools-compact.mjs`, `src/outline.mjs`)**:
+  - `workspace_brief`: One-call `<=1.5 KB` snapshot (mounts & `ro/rw` permissions, 2-level tree, git branch/changes, redaction state, pending queue).
+  - `batch_search`: Up to 20 concurrent queries (`text`, `regex`, `glob`, `fuzzy`, read-only `git`), preferring `rg` (`--with-filename` in mount `cwd`) with pure Node.js fallback.
+  - `quick_outline`: Multi-language symbol and Markdown heading line ranges across up to 40 files (`findBraceBlockEnd` skips parameter lists for destructured-parameter functions up to 1500 lines).
+  - `read_slices`: Batch-read up to 20 line slices with `sha256` fingerprints.
+  - `apply_edits`: Atomic or `best_effort` multi-file hunk edits/writes on `:rw` mounts with CRLF/BOM preservation, line-drift tolerance, physical path locks, and automatic pre-write snapshots.
+  - `handoff_task`: Unified `pull` (list/get/claim) and `push` (propose/checkpoint/submit with inline deliverables).
+- **Hard UTF-8 Inline Budgets & Trimming Controls**: Default `MCP_INLINE_BUDGET_BYTES=8800` (`<=8.8 KB`) and `MCP_BRIEF_BUDGET_BYTES=1536` (`<=1.5 KB`) without mid-character UTF-8 corruption; supports `--profile=compact|minimal`, `--tools=...`, and `--schema-compat=minimal`.
+
+### Unified Mounts, Toggleable Redaction & CLI Upgrades
+- **Unified `MOUNTS` (`src/mounts.mjs`)**: Supports `name[:ro|rw]=/path` or JSON while preserving backward compatibility with `FILES_ROOT`, `NOTES_ROOT`, `REPOS_ROOT`, `REPO_MOUNTS`, and `NOTE_MOUNTS`; `tryGetGitBrief` checks `.git` directly on each mount to avoid duplicate parent git status across submounts.
+- **Toggleable Secret Redaction (`src/redaction.mjs`, `src/admin-api.mjs`)**: Controlled via `REDACTION_ENABLED=true|false`, `--no-redaction`, `GET/PUT /api/redaction`, and `handoff-cli.mjs redaction [status|on|off]`; masks 6 secret classes in MCP outputs and audit logs prior to truncation.
+- **CLI & Compatibility (`cli/handoff-cli.mjs`, `src/server.mjs`, `src/config.mjs`)**: Added `doctor`, `snapshots`, `restore-snapshot`, and `redaction`; retained `createHandoffServer` export alias and `HANDOFF_URL` fallback.
+- **Docker, CI & Docs**: Added `ripgrep` and v1.2.0 env defaults to `Dockerfile`, `MOUNTS` example to `docker-compose.yml`, updated `.github/workflows/test.yml` to `npm test`, and updated `skills/gemini-handoff`, `README*`, `SECURITY*`, and `docs/architecture-note*`.
+
 ## [1.1.0] - 2026-12-01
 
 ### Breaking Naming Standardization

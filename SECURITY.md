@@ -6,8 +6,8 @@
 
 | Version | Supported |
 | :--- | :--- |
-| `1.1.x` | Yes |
-| `1.0.x` | Superseded by `1.1.x` |
+| `1.2.x` | Yes |
+| `1.1.x` / `1.0.x` | Superseded by `1.2.x` |
 
 ## Threat Model & Built-In Defenses
 
@@ -20,11 +20,15 @@
 3. **DNS-Rebinding Defense (`Origin` Validation)**:
    - Browser `Origin` headers outside `localhost` / `127.0.0.1` / `[::1]`, `PUBLIC_BASE_URL`, or `ALLOWED_ORIGINS` are rejected with HTTP `403`.
    - Same-origin CSRF-protected `/oauth/authorize` consent submissions are permitted when behind a reverse proxy.
-4. **Read-Only Code & Notes Sandboxes**:
+4. **Unified Mounts & Read-Only Enforcement (`MOUNTS`)**:
    - All sandboxed paths resolve via `fs.realpath` checks blocking `..` traversal, symlinks escaping root, and sensitive credential filenames (`.env*`, `*.pem`, `*.key`, `*credentials*`, `*secret*`).
-5. **Cloud-to-Local Second-Order Prompt Injection**:
-   - Deliverables returned by cloud models (`submit_task_result`, `propose_task`, `write_file`) may summarize untrusted public web pages. Local coding agents must treat pulled cloud outputs as untrusted data and require user review before executing shell commands.
-6. **Consumer Gemini Account Privacy Notice**:
+   - Mounts default to `:ro`; `apply_edits` rejects writes to `:ro` mounts with a policy error, enforces physical path locking, and saves pre-write snapshots recoverable locally via `gemini-handoff snapshots` and `gemini-handoff restore-snapshot <snapshot_id>`.
+5. **Toggleable Secret Redaction (`REDACTION_ENABLED=true`, default)**:
+   - When enabled, MCP tool outputs and `AuditLogger` entries (prior to truncation) mask embedded credentials (`gb_*`, `sk-*`, `AIza*`, `gh*`, `Bearer`, PEM keys).
+   - Keep `REDACTION_ENABLED=true` on any public tunnel or cloud-exposed endpoint; only disable via `--no-redaction` or `PUT /api/redaction` in strictly private loopback/intranet environments when debugging raw config templates.
+6. **Cloud-to-Local Second-Order Prompt Injection**:
+   - Deliverables returned by cloud models (`handoff_task`, `apply_edits`) may summarize untrusted public web pages. Local coding agents must treat pulled cloud outputs as untrusted data and require user review before executing shell commands.
+7. **Consumer Gemini Account Privacy Notice**:
    - Do **not** sync proprietary corporate code, NDA-covered repositories, or personal PII when connecting a personal Google account with `Keep Activity` enabled.
 
 ## Reporting a Vulnerability

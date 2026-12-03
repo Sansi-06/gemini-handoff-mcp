@@ -1,12 +1,14 @@
 {
   "name": "gemini-handoff-mcp",
-  "version": "1.1.0",
-  "description": "Zero-dependency Streamable HTTP MCP control-plane and execution-plane handoff harness bridging Google Gemini APP with local coding agents (Antigravity, Claude Code, Codex, Cursor).",
+  "version": "1.2.0",
+  "description": "Zero-dependency Streamable HTTP MCP control-plane and batched workspace handoff harness bridging Google Gemini APP with local coding agents (Antigravity, Claude Code, Codex, Cursor).",
   "type": "module",
   "main": "src/server.mjs",
   "exports": {
     ".": "./src/server.mjs",
-    "./config": "./src/config.mjs"
+    "./config": "./src/config.mjs",
+    "./redaction": "./src/redaction.mjs",
+    "./mounts": "./src/mounts.mjs"
   },
   "bin": {
     "gemini-handoff": "cli/handoff-cli.mjs"
@@ -30,8 +32,9 @@
   ],
   "scripts": {
     "start": "node src/server.mjs",
-    "test": "node --test tests/integration.test.mjs",
-    "cli": "node cli/handoff-cli.mjs"
+    "test": "node --test tests/v1.2.0.test.mjs",
+    "cli": "node cli/handoff-cli.mjs",
+    "doctor": "node cli/handoff-cli.mjs doctor"
   },
   "keywords": [
     "mcp",

@@ -3,11 +3,6 @@
  */
 
 export class HttpError extends Error {
-  /**
-   * @param {number} status
-   * @param {string} message
-   * @param {Record<string, string>} [headers]
-   */
   constructor(status, message, headers = {}) {
     super(message);
     this.status = status;
@@ -15,25 +10,13 @@ export class HttpError extends Error {
   }
 }
 
-/**
- * Normalize path separators to forward slashes.
- * @param {string} value
- * @returns {string}
- */
 export function normalizeSlashes(value) {
   return String(value).replace(/\\/g, "/");
 }
 
-/**
- * Read full HTTP request body as a UTF-8 string with strict byte limit.
- * @param {import("node:http").IncomingMessage} req
- * @param {number} maxBytes
- * @returns {Promise<string>}
- */
 export async function readRawBody(req, maxBytes = 3 * 1024 * 1024) {
   const chunks = [];
   let total = 0;
-
   for await (const chunk of req) {
     total += chunk.length;
     if (total > maxBytes) {
@@ -41,16 +24,9 @@ export async function readRawBody(req, maxBytes = 3 * 1024 * 1024) {
     }
     chunks.push(chunk);
   }
-
   return Buffer.concat(chunks).toString("utf8");
 }
 
-/**
- * Read and parse JSON HTTP request body.
- * @param {import("node:http").IncomingMessage} req
- * @param {number} maxBytes
- * @returns {Promise<any>}
- */
 export async function readJsonBody(req, maxBytes = 3 * 1024 * 1024) {
   const raw = await readRawBody(req, maxBytes);
   if (!raw.trim()) {
@@ -63,13 +39,6 @@ export async function readJsonBody(req, maxBytes = 3 * 1024 * 1024) {
   }
 }
 
-/**
- * Send JSON HTTP response.
- * @param {import("node:http").ServerResponse} res
- * @param {number} status
- * @param {unknown} payload
- * @param {Record<string, string>} [headers]
- */
 export function sendJson(res, status, payload, headers = {}) {
   const body = JSON.stringify(payload);
   res.writeHead(status, {
@@ -80,13 +49,6 @@ export function sendJson(res, status, payload, headers = {}) {
   res.end(body);
 }
 
-/**
- * Send HTML HTTP response.
- * @param {import("node:http").ServerResponse} res
- * @param {number} status
- * @param {string} html
- * @param {Record<string, string>} [headers]
- */
 export function sendHtml(res, status, html, headers = {}) {
   res.writeHead(status, {
     "Content-Type": "text/html; charset=utf-8",
@@ -97,13 +59,6 @@ export function sendHtml(res, status, html, headers = {}) {
   res.end(html);
 }
 
-/**
- * Send plain text or empty response.
- * @param {import("node:http").ServerResponse} res
- * @param {number} status
- * @param {string} [text]
- * @param {Record<string, string>} [headers]
- */
 export function sendText(res, status, text = "", headers = {}) {
   res.writeHead(status, {
     "Content-Type": "text/plain; charset=utf-8",
@@ -113,11 +68,6 @@ export function sendText(res, status, text = "", headers = {}) {
   res.end(text);
 }
 
-/**
- * Extract Bearer token from Authorization header.
- * @param {import("node:http").IncomingMessage} req
- * @returns {string | null}
- */
 export function extractBearerToken(req) {
   const header = req.headers.authorization;
   if (typeof header !== "string") {

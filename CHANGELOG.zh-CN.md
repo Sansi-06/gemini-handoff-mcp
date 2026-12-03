@@ -4,6 +4,24 @@
 
 `gemini-handoff-mcp` 的所有重要版本变更均记录于此。
 
+## [1.2.0] - 2026-12-03
+
+### 6 个批量复合工具与硬字节预算重构
+- **MCP 工具面从 20 个收口为 6 个批量复合工具（`src/tools-compact.mjs`、`src/outline.mjs`）**：
+  - `workspace_brief`：一次返回 ≤1.5 KB 快照（挂载点与 `ro/rw` 权限、2 层目录树、git 状态、脱敏状态、待办队列）。
+  - `batch_search`：单次并发最多 20 条查询（`text` / `regex` / `glob` / `fuzzy` / 只读 `git`），优先基于挂载根目录调用 `rg`（`--with-filename`），无 `rg` 自动回退纯 Node.js。
+  - `quick_outline`：批量提取最多 40 个文件的多语言符号与 Markdown 章节行号范围（`findBraceBlockEnd` 跳过参数括号以正确识别解构参数函数，扫描上限 1500 行）。
+  - `read_slices`：批量按行段读取最多 20 个切片并附带 `sha256` 指纹。
+  - `apply_edits`：仅限 `:rw` 挂载的原子（或 `best_effort`）多文件多块编辑/写入，保留 CRLF/BOM、支持轻微行号漂移容错、物理路径锁与写前自动快照。
+  - `handoff_task`：合并任务交接流（`pull` 一键查单/读详情/认领，`push` 一键提案/记录进度/附带内联文件提交）。
+- **硬 UTF-8 字节预算与裁剪参数**：默认单次工具返回 `MCP_INLINE_BUDGET_BYTES=8800`（≤8.8 KB）、快照 `MCP_BRIEF_BUDGET_BYTES=1536`（≤1.5 KB），截断不破坏多字节字符；支持 `--profile=compact|minimal`、`--tools=...`、`--schema-compat=minimal`。
+
+### 统一挂载、可开关脱敏与 CLI 升级
+- **统一挂载点 `MOUNTS`（`src/mounts.mjs`）**：支持 `名称[:ro|rw]=路径` 或 JSON，向下兼容 `FILES_ROOT` / `NOTES_ROOT` / `REPOS_ROOT` / `REPO_MOUNTS` / `NOTE_MOUNTS`；`tryGetGitBrief` 校验独立 `.git` 目录，避免同一父仓库下多个子挂载重复打印 git 状态。
+- **可开关脱敏服务（`src/redaction.mjs`、`src/admin-api.mjs`）**：支持 `REDACTION_ENABLED=true|false`、`--no-redaction`、`GET/PUT /api/redaction` 与 CLI `redaction [status|on|off]`，对 MCP 输出与审计日志（截断前）做 6 类密钥脱敏。
+- **CLI 与兼容增强（`cli/handoff-cli.mjs`、`src/server.mjs`、`src/config.mjs`）**：新增 `doctor`、`snapshots`、`restore-snapshot` 与 `redaction`；保留 `createHandoffServer` 导出别名与 `HANDOFF_URL` 回退读取。
+- **容器、CI 与文档同步**：`Dockerfile` 预装 `ripgrep` 并声明默认参数，`docker-compose.yml` 补充 `MOUNTS` 只读挂载示例，CI 切换至 `npm test`，同步更新 `skills/gemini-handoff`、`README*`、`SECURITY*` 与 `docs/architecture-note*`。
+
 ## [1.1.0] - 2026-12-01
 
 ### 破坏性命名标准化

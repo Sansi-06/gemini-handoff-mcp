@@ -22,4 +22,4 @@ jobs:
           node-version: ${{ matrix.node-version }}
 
       - name: Run Integration Tests
-        run: node --test tests/integration.test.mjs
+        run: npm test

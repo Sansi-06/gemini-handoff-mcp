@@ -45,3 +45,12 @@ Exposing local code to a cloud model requires strict boundaries on both client s
 ## 6. Summary
 
 Separating **"deep reasoning and research"** (cloud Gemini APP) from **"deterministic code edits and test verification"** (local coding agent) over an official, zero-dependency MCP protocol lets solo developers get much further within free-tier limits without brittle browser hacks.
+
+## 7. v1.2.0 Evolution: From 20 Atomic Tools to 6 Batched Compound Tools
+
+In real Gemini APP sessions, exposing 20 fine-grained tools caused excessive round-trips (listing trees, reading files one by one, claiming then fetching tasks) and large search results inflated context usage. `v1.2.0` consolidates the MCP surface into **6 batched compound tools** with hard UTF-8 byte budgets:
+
+- **`workspace_brief` (≤1.5 KB)** replaces separate tree/status/queue calls with a single bounded snapshot.
+- **`batch_search` & `quick_outline` & `read_slices` (≤8.8 KB)** allow up to 20 concurrent searches (backed by `rg` when available), 40-file multi-language outlines, and 20-slice `sha256`-fingerprinted reads in one turn.
+- **`apply_edits` & `handoff_task`** merge atomic/best-effort edits (with pre-write snapshot recovery moved down to the local CLI) and single-call task `pull`/`push` lifecycles.
+- **Unified `MOUNTS` & Toggleable Redaction**: Replaces fragmented mount env vars (`FILES_ROOT`/`REPO_MOUNTS`/`NOTE_MOUNTS`, kept backward-compatible) with `MOUNTS=name[:ro|rw]=/path`, and adds runtime-toggleable secret redaction (`REDACTION_ENABLED`, `--no-redaction`, `GET/PUT /api/redaction`).

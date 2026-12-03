@@ -28,8 +28,8 @@ People using **Google Gemini APP** (Deep Research, Pro reasoning, mobile voice) 
 
 **Gemini Handoff MCP** connects both sides with 4 priorities:
 1. **Zero dependencies, zero setup bloat**: Pure Node.js >= 22. No `npm install`, runs in two commands.
-2. **Read-only code safety + auto-snapshots on writes**: Mounted repositories and notes are strictly read-only with `.env`, private keys, and `node_modules` automatically blocked. Workspace edits enforce `sha256` conflict checks (`dry_run` supported) and save pre-write snapshots so mistakes roll back cleanly.
-3. **Two-way async task handoff (mobile ↔ desktop)**: Dispatch scoped research tasks from your terminal to Gemini APP, or brainstorm on your phone and call `propose_task` so your local coding agent can `pull` the work item when you're back at your desk.
+2. **Read-only code safety + auto-snapshots on writes**: Unified `MOUNTS` enforce `:ro` vs `:rw` boundaries with `.env`, private keys, and `node_modules` automatically blocked. Workspace edits (`apply_edits`) support atomic multi-file hunks, CRLF/BOM preservation, and pre-write snapshots recoverable via CLI.
+3. **Two-way async task handoff (mobile ↔ desktop)**: Dispatch scoped research tasks from your terminal to Gemini APP, or brainstorm on your phone and call `handoff_task(action="push", mode="propose", ...)` so your local coding agent can `pull` the work item when you're back at your desk.
 4. **100% official Custom Apps protocol (zero browser scripts)**: Uses Google's official MCP Streamable HTTP & OAuth 2.1 spec (theoretically compatible with Claude.ai / ChatGPT custom connectors, **untested on those two clients**). No DOM injection, no cookie scraping — works on both mobile and web without account-ban risk.
 
 ### How is this different from alternatives?
@@ -38,7 +38,7 @@ People using **Google Gemini APP** (Deep Research, Pro reasoning, mobile voice) 
 | :--- | :--- | :--- | :--- |
 | **Local CLI calling Gemini** | `pal-mcp-server`, `gemini-mcp-tool` | Works from desktop terminals only; **unusable from mobile Gemini APP** | Reversed flow: puts Gemini APP (mobile/web) in the driver's seat |
 | **Browser extensions / cookie scrapers** | `MCP-SuperAssistant`, `Gemini-API` | Desktop-only, breaks when Google changes DOM, cookie scraping risks bans | **Official Custom Apps protocol** (standard-compatible, untested on other clients), mobile-ready, zero DOM hacks |
-| **All-in-one desktop control bags** | `Desktop UI automation MCPs` | Bundles dozens of unrelated desktop/camera/UI tools with weak guardrails | **Focused 20-tool surface**: read-only mounts, `sha256` edit checks, auto-rollback snapshots |
+| **All-in-one desktop control bags** | `Desktop UI automation MCPs` | Bundles dozens of unrelated desktop/camera/UI tools with weak guardrails | **Focused 6-tool batched surface**: unified `ro/rw` mounts, 8.8 KB inline budget, atomic edits & pre-write snapshots |
 | **Generic remote filesystem MCP** | Filesystem MCP + proxy | File I/O only; no task queue, mobile proposals, or agent handoff workflow | Built specifically for **safe async task handoff** with a CLI, Agent Skill, and boundary protection |
 
 > **Why is a public HTTPS URL required?**  
@@ -92,24 +92,20 @@ Pick either option to tunnel `127.0.0.1:8787`:
    - **Direct path-key URL (no OAuth popup)**: Set `MCP_ACCOUNT_KEYS=acc1:your-long-secret` in `.env`, enter `https://<your-domain>/mcp/u/your-long-secret`, and choose **No authentication**.
 
 > **Time-saving tip (skip typing `@MCP` every time)**:  
-> Consumer Gemini APP enforces turn-based security — an external MCP cannot wake up an idle chat without a user message (this project intentionally avoids browser DOM auto-click scripts). Create a reusable custom instruction / Gem / Gemini Skill in Gemini APP (depending on your account's current entry point) with instructions like: *"Whenever I say `go`, call `list_tasks` / `get_task`, `claim_task` the highest-priority task, complete it, and call `submit_task_result`."* Then opening it and typing **`go`** starts the workflow immediately.
+> Consumer Gemini APP enforces turn-based security — an external MCP cannot wake up an idle chat without a user message (this project intentionally avoids browser DOM auto-click scripts). Create a reusable custom instruction / Gem / Gemini Skill in Gemini APP (depending on your account's current entry point) with instructions like: *"Whenever I say `go`, call `handoff_task(action="pull", claim=true)`, inspect mounted files with `workspace_brief` / `batch_search` / `read_slices`, and call `handoff_task(action="push", mode="submit", ...)`."* Then opening it and typing **`go`** starts the workflow immediately.
 
 ---
 
 ## 2. Mount Local Code & Notes Directly (No Upload Needed)
 
-When running on your own machine, point `.env` directly at local directories instead of pushing files over HTTP:
+When running on your own machine, configure unified `MOUNTS` in `.env` (`name[:ro|rw]=/path`, semicolon-separated or JSON; default mode is `ro`):
 
 ```env
-# Writable sandbox where Gemini can create drafts and reports
-FILES_ROOT=/path/to/your/sandbox-workspace
-
-# Read-only code mounts (semicolon-separated; Gemini can never modify these)
-REPO_MOUNTS=myapp=/path/to/your/project
-
-# Read-only notes mounts
-NOTE_MOUNTS=obsidian=/path/to/your/notes
+# Unified mounts: read-only repos/notes + writable sandbox
+MOUNTS=myapp:ro=/path/to/your/project;obsidian:ro=/path/to/your/notes;work:rw=/path/to/your/sandbox-workspace
 ```
+
+> **Backward compatibility**: Legacy `FILES_ROOT`, `NOTES_ROOT`, `REPOS_ROOT`, `REPO_MOUNTS`, and `NOTE_MOUNTS` in `v1.0.x`/`v1.1.x` `.env` files are still automatically recognized and mapped into unified mounts.
 
 ---
 
@@ -119,8 +115,8 @@ If you just want Gemini to read mounted folders in chat, you are already done.
 To dispatch scoped async tasks between your **local coding agent** (via [skills/gemini-handoff/SKILL.md](./skills/gemini-handoff/SKILL.md)) and **Gemini APP**:
 
 ```bash
-# 1. Verify connectivity
-gemini-handoff health
+# 1. Run full environment & MCP handshake diagnostics (or quick ping with `health`)
+gemini-handoff doctor
 
 # 2. (Optional, for remote server setups) Upload reference context or read-only repo files
 gemini-handoff push-file ./spec.md research/spec.md --account acc1
@@ -133,26 +129,35 @@ gemini-handoff dispatch \
   --attach research/spec.md \
   --account acc1
 
-# 4. Pull distilled results back locally (stdout wrapped in randomized untrusted-data boundaries)
+# 4. Pull distilled results back locally
 gemini-handoff list --status completed --account acc1
 gemini-handoff pull <task_id> --out ./result.md
 
 # 5. Review & pull proposals initiated from mobile/web Gemini APP
 gemini-handoff proposals
 gemini-handoff pull <proposed_task_id>
+
+# 6. Toggle secret redaction at runtime or restore pre-write snapshots
+gemini-handoff redaction status
+gemini-handoff redaction off   # or `on` (startup flags: `--no-redaction`, `--profile=compact|minimal`, `--tools=...`)
+gemini-handoff snapshots
+gemini-handoff restore-snapshot <snapshot_id>
 ```
 
 ---
 
-## 4. Tools Exposed to Gemini APP (20 Tools)
+## 4. Tools Exposed to Gemini APP (6 Batched Compound Tools)
 
-| Category | Tools | Purpose |
-| :--- | :--- | :--- |
-| **Task Queue** | `list_tasks`, `get_task`, `claim_task`, `checkpoint_task`, `submit_task_result`, `propose_task` | Inspect/claim tasks, save long-task checkpoints, submit reports, or propose new tasks back to desktop |
-| **Workspace (`FILES_ROOT`)** | `list_files`, `read_file`, `search_files`, `write_file`, `edit_file`, `list_file_snapshots`, `restore_file_snapshot` | Sandboxed read/write (`edit_file` supports `dry_run` + `sha256` checks and auto-snapshots every write for instant rollback) |
-| **Read-Only Notes (`NOTES_ROOT`)** | `list_notes`, `search_notes`, `read_note` | 100% read-only browsing and search |
-| **Read-Only Repos (`REPOS_ROOT`)** | `list_repo_tree`, `search_repo_code`, `read_repo_file` | 100% read-only code access with `.env`, keys, and binary files automatically hidden |
-| **Status** | `get_workspace_status` | Inspect active mounts, queue counts, and active guardrails |
+All tool responses are capped at **8.8 KB UTF-8** by default (`MCP_INLINE_BUDGET_BYTES=8800`), with `workspace_brief` capped at **1.5 KB** (`MCP_BRIEF_BUDGET_BYTES=1536`) to keep cloud reasoning turns fast and token-efficient.
+
+| Tool | Purpose |
+| :--- | :--- |
+| `workspace_brief` | One-shot ≤1.5 KB snapshot: active `ro/rw` mounts, 2-level directory tree, git status (for `.git` mounts), redaction status, and pending task queue |
+| `batch_search` | Run up to 20 concurrent queries (`text`, `regex`, `glob`, `fuzzy`, or read-only `git`) — uses `rg` when available with pure Node.js fallback |
+| `quick_outline` | Extract multi-language symbols & Markdown heading line ranges across up to 40 files |
+| `read_slices` | Batch-read up to 20 file line ranges with `sha256` fingerprints |
+| `apply_edits` | Atomic (or `best_effort`) multi-file hunk edits/writes on `:rw` mounts, preserving CRLF/BOM and saving pre-write snapshots |
+| `handoff_task` | Unified task lifecycle: `pull` (list/get/claim in one call) & `push` (propose/checkpoint/submit with inline deliverables) |
 
 ---
 
@@ -160,8 +165,9 @@ gemini-handoff pull <proposed_task_id>
 
 1. **Do not sync proprietary or sensitive code**: Consumer Gemini APP with Connected Apps typically requires `Keep Activity` enabled. Only use this with personal projects, open-source code, or sanitized material — **never upload confidential company source code, PII, or production credentials**.
 2. **Protect path-key URLs**: If using `/mcp/u/<key>`, ensure reverse proxies strip path keys from logs (see [deploy/Caddyfile.example](./deploy/Caddyfile.example) and [deploy/nginx.conf.example](./deploy/nginx.conf.example)).
-3. **Review cloud deliverables before executing commands**: `gemini-handoff pull` wraps stdout output in randomized `<<<UNTRUSTED_REMOTE_ARTIFACT_BEGIN nonce=...>>>` boundaries to reduce second-order prompt injection risk; always inspect pulled reports before running suggested shell commands.
-4. **Account isolation**: `TENANT_ISOLATION=true` is enabled by default so different account keys stay isolated in separate queues, files, and snapshots.
+3. **Toggleable secret redaction (`REDACTION_ENABLED=true`)**: Enabled by default to mask API keys/tokens in MCP outputs and audit logs before truncation; toggleable via `--no-redaction`, `GET/PUT /api/redaction`, or `gemini-handoff redaction [status|on|off]`.
+4. **Review cloud deliverables before executing commands**: Always inspect pulled reports and `handoff_task` proposals before running suggested shell commands.
+5. **Account isolation**: `TENANT_ISOLATION=true` is enabled by default so different account keys stay isolated in separate queues, files, and snapshots.
 
 See [SECURITY.md](./SECURITY.md) ([中文](./SECURITY.zh-CN.md)) for the full threat model, [docs/architecture-note.md](./docs/architecture-note.md) ([中文](./docs/architecture-note.zh-CN.md)) for the design background, and [CHANGELOG.md](./CHANGELOG.md) ([中文](./CHANGELOG.zh-CN.md)) for release notes.
 
@@ -184,7 +190,7 @@ Want mobile Gemini APP to stay connected and submit `propose_task` ideas even wh
 ## 7. Run Tests & License
 
 ```bash
-node --test tests/integration.test.mjs
+npm test
 ```
 
 Licensed under the [MIT License](./LICENSE).

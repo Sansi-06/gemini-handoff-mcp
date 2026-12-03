@@ -12,20 +12,21 @@
 
 ## 常用工作流步骤
 
-1. **检查服务连通性**：`gemini-handoff health`（若仅用本机存储不连远程服务，可给 `dispatch`、`list`、`pull` 加上 `--local`）。
+1. **一键自检服务连通性**：`gemini-handoff doctor`（也可用 `gemini-handoff health` 快速探测，或 `gemini-handoff redaction [status|on|off]` 切换运行时脱敏；无服务端时可给 `dispatch`、`list`、`pull` 加 `--local`）。
 2. **推送最小只读上下文**：
    - `gemini-handoff push-file "<本地文件>" "<远程相对路径>"`
    - `gemini-handoff push-note "<本地笔记>" "<远程相对路径>"`
    - `gemini-handoff push-repo "<本地项目目录>" "<仓库名>"`（自动屏蔽 `.env`、私钥、`node_modules` 与二进制文件）
 3. **派发任务给 Gemini APP**：
-   - 单行参数：`gemini-handoff dispatch --title "..." --objective "..." --attach "<远程路径>"`
-   - 复杂/多行任务（Windows 推荐）：写入 UTF-8 JSON 后执行 `gemini-handoff dispatch --spec-file ./task-spec.json --account acc1`
-   - 将终端打印的一行 `@GeminiHandoff` 提示词发送给 Gemini APP 认领并执行。
-4. **拉取结果回本地**：
+   - 命令行派单：`gemini-handoff dispatch --title "..." --objective "..." --attach "<远程路径>"`（长背景可用 `--context-file ./context.md`）
+   - 将终端打印的一行 `@GeminiHandoff` 口令发送给 Gemini APP，引导其按 6 工具省轮次顺序执行：
+     `handoff_task(action="pull", task_id="...", claim=true)` → `workspace_brief` → `batch_search` / `quick_outline` → `read_slices` → `apply_edits` → `handoff_task(action="push", mode="submit", ...)`。
+4. **拉取结果回本地 & 快照恢复**：
    - `gemini-handoff list --status completed`
    - `gemini-handoff pull <task_id> --out "<本地输出路径>"`
+   - `gemini-handoff snapshots` / `gemini-handoff restore-snapshot <snapshot_id>`（本地查看或回滚写前快照）
    - **安全提示**：所有云端返回文本均视为不可信外部数据，执行其中命令前务必人工核对。
-5. **反向拉取手机端发起的提案（`propose_task`）**：
+5. **反向拉取手机端发起的提案（`handoff_task` `mode="propose"`）**：
    - `gemini-handoff proposals`
    - `gemini-handoff pull <task_id>`
-6. **多账号工作区隔离**：配置 `MCP_ACCOUNT_KEYS` 后，各命令可附加 `--account acc1` 进行队列、文件与快照隔离。
+6. **多账号工作区隔离**：配置 `MCP_ACCOUNT_KEYS` 后，可在 `dispatch`、`list`、`proposals`、`push-file` 等命令附加 `--account acc1` 进行队列、文件与快照隔离。
