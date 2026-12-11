@@ -1,291 +1,264 @@
 #!/usr/bin/env node
-import { execFile } from "node:child_process";
+import { spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
-import fsp from "node:fs/promises";
 import path from "node:path";
-import { promisify } from "node:util";
-import { APP_VERSION, PROJECT_ROOT, loadConfig, loadEnvFile } from "../src/config.mjs";
-import { SnapshotStore } from "../src/harness.mjs";
-import { normalizeSlashes } from "../src/http-utils.mjs";
-import { isIgnoredDir, isLikelyBinary, isSensitivePath } from "../src/security.mjs";
-import { TaskStore } from "../src/store.mjs";
+import { APP_VERSION, PROJECT_ROOT, loadEnvFile } from "../src/config.mjs";
+import { importSelectedExtensions, scanLocalExtensions } from "../src/ext/importer.mjs";
+import { createBridgeServer } from "../src/server.mjs";
+import { buildTunnelCommand } from "../src/tunnel.mjs";
 
-const execFileAsync = promisify(execFile);
-const MAX_REPO_PUSH_FILE_BYTES = 512 * 1024;
-const BOOLEAN_FLAGS = new Set(["force", "local", "help", "h", "json"]);
-const REPEATABLE_FLAGS = new Set(["attach", "tag", "tags"]);
-
-function parseCliArgs(argv) {
-  const positionals = [];
+export function parseCliArgs(argv = process.argv.slice(2)) {
+  const [cmd = "help", ...rest] = argv;
   const flags = {};
-  for (let i = 0; i < argv.length; i += 1) {
-    const token = argv[i];
-    if (!token.startsWith("-")) { positionals.push(token); continue; }
-    if (token === "-h" || token === "--help") { flags.help = true; continue; }
-    const eqIdx = token.indexOf("=");
-    let key, val;
-    if (eqIdx !== -1) {
-      key = token.slice(0, eqIdx).replace(/^--?/, "");
-      val = token.slice(eqIdx + 1);
-    } else {
-      key = token.replace(/^--?/, "");
-      if (BOOLEAN_FLAGS.has(key)) val = true;
-      else {
-        if (i + 1 >= argv.length) throw new Error(`Missing value for flag --${key}`);
-        val = argv[++i];
+  const positionals = [];
+  for (let i = 0; i < rest.length; i += 1) {
+    const a = rest[i];
+    if (a.startsWith("--")) {
+      const eq = a.indexOf("=");
+      if (eq > 2) {
+        flags[a.slice(2, eq)] = a.slice(eq + 1);
+      } else {
+        const k = a.slice(2);
+        const next = rest[i + 1];
+        if (next && !next.startsWith("--")) { flags[k] = next; i += 1; }
+        else flags[k] = true;
       }
-    }
-    if (REPEATABLE_FLAGS.has(key)) {
-      if (!Array.isArray(flags[key])) flags[key] = [];
-      flags[key].push(val);
-    } else {
-      flags[key] = val;
-    }
+    } else positionals.push(a);
   }
-  return { command: positionals[0] || "help", args: positionals.slice(1), flags };
+  return { cmd, flags, positionals };
 }
 
-function resolveCliSettings(flags) {
-  const envFilePath = flags.env ? path.resolve(String(flags.env)) : path.join(PROJECT_ROOT, ".env");
-  const fileEnv = loadEnvFile(envFilePath, { override: false, assignToProcessEnv: false });
-  const getVar = (key, fallback = "") => process.env[key] ?? fileEnv[key] ?? fallback;
-  const rawDataDir = flags["data-dir"] ? String(flags["data-dir"]) : getVar("DATA_DIR", "./data");
-  const dataDir = path.resolve(PROJECT_ROOT, rawDataDir);
-  return {
-    envFilePath,
-    bridgeUrl: String(flags.url || getVar("BRIDGE_URL") || getVar("HANDOFF_URL", "http://127.0.0.1:8787")).replace(/\/+$/, ""),
-    adminToken: String(getVar("ADMIN_TOKEN", "")).trim(),
-    dataDir,
-    tasksDir: path.join(dataDir, "tasks"),
-    snapshotsDir: path.join(dataDir, "snapshots"),
-    filesRoot: getVar("FILES_ROOT") ? path.resolve(PROJECT_ROOT, getVar("FILES_ROOT")) : path.join(dataDir, "files"),
-    notesRoot: getVar("NOTES_ROOT") ? path.resolve(PROJECT_ROOT, getVar("NOTES_ROOT")) : path.join(dataDir, "notes"),
-    reposRoot: getVar("REPOS_ROOT") ? path.resolve(PROJECT_ROOT, getVar("REPOS_ROOT")) : path.join(dataDir, "repos"),
-  };
+export function resolveCliSettings(flags = {}, env = process.env) {
+  const fileEnv = loadEnvFile(flags.env || path.join(PROJECT_ROOT, ".env"));
+  const pick = (fk, ek, fb = "") => flags[fk] ?? env[ek] ?? fileEnv[ek] ?? fb;
+  const baseUrl = String(pick("url", "HANDOFF_URL", "") || pick("url", "BRIDGE_URL", "") || `http://${pick("host", "HOST", "127.0.0.1")}:${pick("port", "PORT", "8787")}`).replace(/\/+$/, "");
+  const adminToken = String(pick("token", "ADMIN_TOKEN", "")).trim();
+  const extRoot = path.resolve(PROJECT_ROOT, String(pick("ext-root", "EXT_ROOT", "./data/ext")));
+  return { baseUrl, adminToken, extRoot };
 }
 
-function encodeSyncRelPath(relPath) {
-  const segments = normalizeSlashes(relPath).split("/").filter((s) => s.length > 0);
-  if (segments.length === 0) throw new Error("Remote relative path cannot be empty");
-  return segments.map((s) => encodeURIComponent(s)).join("/");
-}
-
-async function apiRequest(settings, method, endpointPath, { body, bodyIsJson = true, expectJson = true, requireAuth = true } = {}) {
-  const headers = {};
-  if (requireAuth) {
-    if (!settings.adminToken) throw new Error(`ADMIN_TOKEN is not configured.`);
-    headers.Authorization = `Bearer ${settings.adminToken}`;
+async function apiReq(settings, method, reqPath, body = null, { rawText = false } = {}) {
+  const headers = { "Accept-Encoding": "br, gzip, deflate" };
+  if (settings.adminToken) headers.Authorization = `Bearer ${settings.adminToken}`;
+  let payload;
+  if (body !== null) {
+    headers["Content-Type"] = rawText ? "text/plain; charset=utf-8" : "application/json";
+    payload = rawText ? String(body) : JSON.stringify(body);
   }
-  if (body !== undefined && bodyIsJson) headers["Content-Type"] = "application/json; charset=utf-8";
-  else if (body !== undefined) headers["Content-Type"] = "text/plain; charset=utf-8";
-  const res = await fetch(`${settings.bridgeUrl}${endpointPath}`, {
-    method, headers, body: body !== undefined ? (bodyIsJson ? JSON.stringify(body) : body) : undefined,
-  });
+  const res = await fetch(`${settings.baseUrl}${reqPath}`, { method, headers, body: payload });
   const text = await res.text();
-  if (!res.ok) throw new Error(`HTTP ${res.status} from ${endpointPath}: ${text}`);
-  return expectJson ? JSON.parse(text || "{}") : text;
+  let json = null;
+  try { json = JSON.parse(text); } catch {}
+  if (!res.ok) throw new Error(`HTTP ${res.status}: ${json?.message || json?.error || text}`);
+  return json ?? text;
 }
 
-async function cmdInitEnv(flags, settings) {
-  const targetEnvPath = settings.envFilePath;
-  const envExists = fs.existsSync(targetEnvPath);
-  let wroteEnv = false;
-  if (!envExists || flags.force) {
-    const ownerPassphrase = crypto.randomBytes(18).toString("base64url");
-    const adminToken = `gb_adm_${crypto.randomBytes(24).toString("base64url")}`;
-    const envBody = [
-      `# Generated by gemini-handoff-mcp v${APP_VERSION} init-env`,
-      "PORT=8787", "HOST=127.0.0.1", "PUBLIC_BASE_URL=", "DATA_DIR=./data", "",
-      `OWNER_PASSPHRASE=${ownerPassphrase}`, `ADMIN_TOKEN=${adminToken}`, "",
-      "MCP_PROFILE=compact", "MCP_INLINE_BUDGET_BYTES=8800", "REDACTION_ENABLED=true",
-      "# MOUNTS=workspace:rw=./data/files;docs:ro=./data/notes", "",
-      "BRIDGE_URL=http://127.0.0.1:8787", "TENANT_ISOLATION=true", "ALLOWED_ORIGINS=https://gemini.google.com", "",
-    ].join("\n");
-    await fsp.mkdir(path.dirname(targetEnvPath), { recursive: true });
-    await fsp.writeFile(targetEnvPath, envBody, { encoding: "utf8", mode: 0o600 });
-    wroteEnv = true;
-  }
-  for (const dir of [settings.dataDir, settings.tasksDir, settings.filesRoot, settings.notesRoot, settings.reposRoot]) {
-    await fsp.mkdir(dir, { recursive: true });
-  }
-  console.log(wroteEnv ? `Created ${targetEnvPath}` : `Kept existing ${targetEnvPath}`);
-  console.log("Next: node src/server.mjs && node cli/handoff-cli.mjs doctor");
+function cmdInitEnv(flags) {
+  const target = path.resolve(flags.out || flags.env || path.join(PROJECT_ROOT, ".env"));
+  if (fs.existsSync(target) && !flags.force) throw new Error(`.env already exists at ${target} (pass --force to overwrite)`);
+  const content = [
+    `PORT=8787`,
+    `HOST=127.0.0.1`,
+    `OWNER_PASSPHRASE=ghm_pass_${crypto.randomBytes(12).toString("hex")}`,
+    `ADMIN_TOKEN=gb_adm_${crypto.randomBytes(16).toString("hex")}`,
+    `TUNNEL_TOKEN=ghm_tun_${crypto.randomBytes(18).toString("hex")}`,
+    `REDACTION_ENABLED=true`,
+    `EXT_HARNESS_ENABLED=true`,
+    `LOCAL_CHANNEL_HEARTBEAT_MS=45000`,
+  ].join("\n") + "\n";
+  fs.writeFileSync(target, content, "utf8");
+  console.log(`Initialized ${target}`);
+  return target;
 }
 
-async function cmdDoctor(flags, settings) {
-  const checks = [];
-  const record = (name, ok, detail) => checks.push({ name, ok, detail });
+async function cmdDoctor(settings) {
   const major = Number(process.versions.node.split(".")[0]);
-  record("node_version", major >= 18, `Node.js v${process.versions.node}`);
-  try {
-    const { stdout } = await execFileAsync("rg", ["--version"], { timeout: 1500 });
-    record("ripgrep_optional", true, stdout.split(/\r?\n/)[0]);
-  } catch {
-    record("ripgrep_optional", true, "not installed (pure Node.js fallback active)");
+  const health = await apiReq(settings, "GET", "/api/health");
+  const ok = Boolean(health?.ok);
+  console.log(JSON.stringify({ ok, node: process.versions.node, node_ge_22: major >= 22, server: health }, null, 2));
+  if (!ok) process.exitCode = 1;
+}
+
+async function cmdUp(flags) {
+  const envPath = path.resolve(flags.env || path.join(PROJECT_ROOT, ".env"));
+  if (!fs.existsSync(envPath) && !flags["no-init"]) {
+    cmdInitEnv({ out: envPath });
   }
-  record("env_file", fs.existsSync(settings.envFilePath), settings.envFilePath);
-  record("data_dir", fs.existsSync(settings.dataDir), settings.dataDir);
-  let serverUp = false;
-  try {
-    const health = await apiRequest(settings, "GET", "/api/health", { requireAuth: false });
-    serverUp = Boolean(health.ok);
-    record("server_health", serverUp, `v${health.version} profile=${health.mcp_profile} redaction=${health.redaction_enabled ? "on" : "off"} budget=${health.inline_budget_bytes}B`);
-  } catch (err) {
-    record("server_health", false, `${settings.bridgeUrl}/api/health unreachable (${err.message})`);
+  const overrides = { envPath };
+  if (flags.port !== undefined) overrides.port = Number(flags.port);
+  if (flags.host) overrides.host = String(flags.host);
+  const { server, adminServer, config, pairing } = createBridgeServer(overrides);
+
+  await new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(config.port, config.host, resolve);
+  });
+  const addr = server.address();
+  const boundPort = typeof addr === "object" && addr ? addr.port : config.port;
+  const localUrl = `http://${config.host}:${boundPort}`;
+
+  if (adminServer) {
+    await new Promise((resolve, reject) => {
+      adminServer.once("error", reject);
+      adminServer.listen(config.adminPort, config.adminHost, resolve);
+    });
   }
-  if (serverUp) {
-    try {
-      const oauthMeta = await apiRequest(settings, "GET", "/.well-known/oauth-authorization-server", { requireAuth: false });
-      record("oauth_discovery", Boolean(oauthMeta.authorization_endpoint), oauthMeta.issuer);
-    } catch (err) {
-      record("oauth_discovery", false, err.message);
-    }
-    if (settings.adminToken) {
-      try {
-        const initRes = await apiRequest(settings, "POST", "/mcp", { body: { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-11-25" } } });
-        const listRes = await apiRequest(settings, "POST", "/mcp", { body: { jsonrpc: "2.0", id: 2, method: "tools/list", params: {} } });
-        const toolNames = (listRes?.result?.tools || []).map((t) => t.name);
-        record("mcp_handshake", Boolean(initRes?.result?.serverInfo?.version) && toolNames.length > 0, `${toolNames.length} tools: ${toolNames.join(", ")}`);
-      } catch (err) {
-        record("mcp_handshake", false, err.message);
+
+  console.log(`[gemini-handoff-mcp v${APP_VERSION}] Local MCP server listening on ${localUrl}/mcp`);
+  console.log(`[console] ${localUrl}/ui/extensions`);
+
+  let tunnelChild = null;
+  const cfToken = String(flags["cf-token"] || process.env.CF_TUNNEL_TOKEN || "").trim();
+  const noTunnel = Boolean(flags["no-tunnel"]);
+
+  if (noTunnel) {
+    const pair = pairing.issue({ publicUrl: config.publicBaseUrl || localUrl, mode: "local" });
+    console.log(`[pair] Code: ${pair.code} (valid 2m) | MCP: ${pair.mcp_url}`);
+  } else {
+    const cmd = buildTunnelCommand({ port: boundPort, cfToken, bin: String(flags["cloudflared-bin"] || "cloudflared") });
+    console.log(`[tunnel] Starting Cloudflare Tunnel (${cmd.mode} mode)...`);
+    tunnelChild = spawn(cmd.bin, cmd.args, { stdio: ["ignore", "pipe", "pipe"] });
+    let announced = false;
+    const onTunnelChunk = (buf) => {
+      const s = buf.toString("utf8");
+      if (!announced) {
+        const m = s.match(/https:\/\/[a-z0-9-]+\.trycloudflare\.com/i);
+        if (m) {
+          announced = true;
+          const pair = pairing.issue({ publicUrl: m[0], mode: "trial" });
+          console.log(`[tunnel] Public URL: ${m[0]}`);
+          console.log(`[pair]   MCP URL:    ${pair.mcp_url}`);
+          console.log(`[pair]   Pair Code:  ${pair.code} (expires in 2m)`);
+        }
       }
-    } else {
-      record("mcp_handshake", false, "ADMIN_TOKEN missing");
+    };
+    tunnelChild.stdout?.on("data", onTunnelChunk);
+    tunnelChild.stderr?.on("data", onTunnelChunk);
+    tunnelChild.on("error", (err) => {
+      if (err?.code === "ENOENT") {
+        console.warn(`[tunnel] 'cloudflared' not found in PATH. Install cloudflared or re-run with --no-tunnel.`);
+      } else {
+        console.warn(`[tunnel] failed to start: ${err.message}`);
+      }
+    });
+    if (cmd.mode === "persistent" && config.publicBaseUrl) {
+      const pair = pairing.issue({ publicUrl: config.publicBaseUrl, mode: "persistent" });
+      console.log(`[pair]   MCP URL:    ${pair.mcp_url}`);
+      console.log(`[pair]   Pair Code:  ${pair.code} (expires in 2m)`);
     }
   }
-  if (flags.json) console.log(JSON.stringify({ ok: checks.every((c) => c.ok), checks }, null, 2));
-  else for (const c of checks) console.log(`[${c.ok ? "OK" : "FAIL"}] ${c.name}: ${c.detail}`);
-  if (!checks.every((c) => c.ok)) process.exitCode = 1;
-}
 
-async function cmdRedaction(args, settings) {
-  const mode = (args[0] || "status").toLowerCase();
-  if (mode === "status") { console.log(JSON.stringify(await apiRequest(settings, "GET", "/api/redaction"), null, 2)); return; }
-  if (mode === "on" || mode === "off") { console.log(JSON.stringify(await apiRequest(settings, "PUT", "/api/redaction", { body: { enabled: mode === "on" } }), null, 2)); return; }
-  throw new Error("Usage: redaction [status|on|off]");
-}
-
-async function cmdSnapshots(args, flags, settings) {
-  const items = await new SnapshotStore(settings.snapshotsDir).list({ path: flags.path || "", limit: Number(flags.limit || 20), account: flags.account || "" });
-  if (flags.json) { console.log(JSON.stringify(items, null, 2)); return; }
-  if (items.length === 0) { console.log("No snapshots found."); return; }
-  for (const s of items) console.log(`${s.id}  ${s.created_at}  ${s.mount || "files"}/${s.rel_path}  (${s.bytes}B)`);
-}
-
-async function cmdRestoreSnapshot(args, flags, settings) {
-  const snapshotId = args[0];
-  if (!snapshotId) throw new Error("Usage: restore-snapshot <snapshot_id>");
-  const cfg = loadConfig({ envPath: settings.envFilePath, skipDotEnv: !fs.existsSync(settings.envFilePath) });
-  const receipt = await new SnapshotStore(settings.snapshotsDir).restore({ snapshotId, filesRoot: settings.filesRoot, config: cfg, actor: "cli", account: flags.account || "" });
-  console.log(JSON.stringify(receipt, null, 2));
-}
-
-async function cmdDispatch(flags, settings) {
-  const title = String(flags.title || "").trim();
-  const objective = String(flags.objective || "").trim();
-  if (!title || !objective) throw new Error("dispatch requires --title and --objective");
-  let context = String(flags.context || "");
-  if (flags["context-file"]) {
-    const fc = await fsp.readFile(path.resolve(String(flags["context-file"])), "utf8");
-    context = context ? `${context}\n\n${fc}` : fc;
-  }
-  const payload = {
-    title, objective, instructions: String(flags.instructions || "").trim(), context,
-    attached_files: Array.isArray(flags.attach) ? flags.attach : [],
-    priority: flags.priority || "normal",
-    tags: [...(flags.tag || []), ...(flags.tags || [])].flatMap((t) => String(t).split(",")).map((t) => t.trim()).filter(Boolean),
-    account: flags.account ? String(flags.account).trim().toLowerCase() : undefined,
+  const shutdown = () => {
+    try { tunnelChild?.kill("SIGTERM"); } catch {}
+    try { adminServer?.close(); } catch {}
+    server.close(() => process.exit(0));
   };
-  const task = flags.local ? await new TaskStore(settings.tasksDir).createTask(payload) : (await apiRequest(settings, "POST", "/api/tasks", { body: payload })).task;
-  console.log(`Task dispatched: ${task.id} (${task.title})`);
-  console.log(`Prompt: @GeminiHandoff 请调用 handoff_task(action="pull", task_id="${task.id}", claim=true) 执行任务，完成后提交结果。`);
+  process.once("SIGINT", shutdown);
+  process.once("SIGTERM", shutdown);
 }
 
-async function cmdList(flags, settings) {
-  const status = String(flags.status || "all");
-  const limit = Number(flags.limit || 20);
-  const tasks = flags.local
-    ? await new TaskStore(settings.tasksDir).listTasks({ status, limit, account: flags.account || "" })
-    : (await apiRequest(settings, "GET", `/api/tasks?status=${encodeURIComponent(status)}&limit=${limit}`)).tasks || [];
-  if (flags.json) { console.log(JSON.stringify(tasks, null, 2)); return; }
-  for (const t of tasks) console.log(`${t.id}  [${t.status}]  (${t.priority})  ${t.title}`);
-}
-
-async function cmdPull(args, flags, settings) {
-  const taskId = args[0];
-  if (!taskId) throw new Error("pull requires <task_id>");
-  const task = flags.local ? await new TaskStore(settings.tasksDir).getTask(taskId) : (await apiRequest(settings, "GET", `/api/tasks/${encodeURIComponent(taskId)}`)).task;
-  console.log(`Task: ${task.id} [${task.status}] - ${task.title}`);
-  console.log(task.result_summary || "(No summary)");
-  if (task.result_markdown) {
-    if (flags.out) { await fsp.writeFile(path.resolve(String(flags.out)), task.result_markdown, "utf8"); console.log(`Written to ${flags.out}`); }
-    else console.log("\n" + task.result_markdown);
+async function cmdScan(flags, settings) {
+  if (flags.remote) {
+    const res = await apiReq(settings, "GET", `/api/ext/scan${flags.home ? `?home=${encodeURIComponent(flags.home)}` : ""}`);
+    console.log(JSON.stringify(res, null, 2));
+    return res;
   }
+  const scan = await scanLocalExtensions({ home: flags.home || undefined });
+  console.log(JSON.stringify(scan, null, 2));
+  return scan;
 }
 
-async function cmdPushBucketFile(bucket, args, settings, flags = {}) {
-  const [localPath, remoteRel] = args;
-  if (!localPath || !remoteRel) throw new Error(`Usage: push-${bucket === "notes" ? "note" : "file"} <local> <remote>`);
-  const content = await fsp.readFile(path.resolve(localPath), "utf8");
-  const query = bucket === "files" && flags?.account ? `?account=${encodeURIComponent(flags.account)}` : "";
-  const res = await apiRequest(settings, "PUT", `/api/sync/${bucket}/${encodeSyncRelPath(remoteRel)}${query}`, { body: content, bodyIsJson: false });
-  console.log(`Uploaded ${res.path} (${res.bytes}B)`);
-}
+async function cmdImport(flags, positionals, settings) {
+  const rawList = flags.uids ? String(flags.uids).split(",") : positionals.flatMap((p) => String(p).split(","));
+  const explicitUids = rawList.map((s) => s.trim()).filter(Boolean);
 
-async function cmdPushRepo(args, settings) {
-  const [localDirArg, repoNameArg] = args;
-  if (!localDirArg || !repoNameArg) throw new Error("Usage: push-repo <local_dir> <repo_name>");
-  const localDir = path.resolve(localDirArg);
-  const repoName = normalizeSlashes(repoNameArg).replace(/^\/+|\/+$/g, "");
-  let uploaded = 0, skipped = 0;
-  async function walk(cur, prefix) {
-    for (const e of await fsp.readdir(cur, { withFileTypes: true })) {
-      if (e.isSymbolicLink()) { skipped += 1; continue; }
-      const rel = prefix ? `${prefix}/${e.name}` : e.name;
-      const full = path.join(cur, e.name);
-      if (e.isDirectory()) {
-        if (isIgnoredDir(e.name) || isSensitivePath(rel)) { skipped += 1; continue; }
-        await walk(full, rel);
-      } else if (e.isFile()) {
-        if (isSensitivePath(rel)) { skipped += 1; continue; }
-        const st = await fsp.stat(full);
-        if (st.size > MAX_REPO_PUSH_FILE_BYTES) { skipped += 1; continue; }
-        const buf = await fsp.readFile(full);
-        if (isLikelyBinary(buf)) { skipped += 1; continue; }
-        await apiRequest(settings, "PUT", `/api/sync/repos/${encodeSyncRelPath(`${repoName}/${rel}`)}`, { body: buf.toString("utf8"), bodyIsJson: false });
-        uploaded += 1;
-      }
+  if (flags.remote) {
+    let uids = explicitUids;
+    if (flags.all && !uids.length) {
+      const scan = await apiReq(settings, "GET", "/api/ext/scan");
+      uids = (scan.candidates || []).map((c) => c.uid);
     }
+    if (!uids.length) throw new Error("Specify extension UIDs or pass --all");
+    const res = await apiReq(settings, "POST", "/api/ext/import", { selected_uids: uids });
+    console.log(JSON.stringify(res, null, 2));
+    return res;
   }
-  await walk(localDir, "");
-  console.log(`Repo sync (${repoName}): uploaded=${uploaded}, skipped=${skipped}`);
+
+  const scanResult = await scanLocalExtensions({ home: flags.home || undefined });
+  const selectedUids = flags.all ? scanResult.candidates.map((c) => c.uid) : explicitUids;
+  if (!selectedUids.length) throw new Error("Specify extension UIDs (from `gemini-handoff scan`) or pass --all");
+  const res = await importSelectedExtensions({ extRoot: settings.extRoot, selectedUids, scanResult });
+  console.log(JSON.stringify(res, null, 2));
+  return res;
 }
 
-function printHelp() {
-  console.log(`Gemini Handoff CLI v${APP_VERSION}\nCommands: init-env | doctor | redaction [status|on|off] | snapshots | restore-snapshot | health | dispatch | list | pull | push-file | push-note | push-repo`);
+async function cmdPushFile(flags, positionals, settings) {
+  const localPath = path.resolve(flags.file || positionals[0] || "");
+  if (!flags.file && !positionals[0]) throw new Error("Usage: gemini-handoff push-file <localPath> [remotePath] [--bucket files|notes|repos]");
+  const content = fs.readFileSync(localPath, "utf8");
+  let remoteRaw = String(flags.to || positionals[1] || path.basename(localPath)).replace(/\\/g, "/").replace(/^\/+/, "");
+  let bucket = String(flags.bucket || "files").trim();
+  const bucketMatch = remoteRaw.match(/^(files|notes|repos)\/(.+)$/);
+  if (bucketMatch) {
+    bucket = bucketMatch[1];
+    remoteRaw = bucketMatch[2];
+  }
+  const encodedRel = remoteRaw.split("/").map(encodeURIComponent).join("/");
+  const qs = flags.account ? `?account=${encodeURIComponent(flags.account)}` : "";
+  const out = await apiReq(settings, "PUT", `/api/sync/${bucket}/${encodedRel}${qs}`, content, { rawText: true });
+  console.log(JSON.stringify(out, null, 2));
+  return out;
 }
 
-async function main() {
-  const { command, args, flags } = parseCliArgs(process.argv.slice(2));
-  if (flags.help || command === "help") { printHelp(); return; }
+async function cmdProposals(flags, positionals, settings) {
+  const sub = positionals[0] || "list";
+  if (sub === "apply") {
+    const id = positionals[1] || flags.id || "";
+    if (!id) throw new Error("Usage: gemini-handoff proposals apply <proposal_id>");
+    const out = await apiReq(settings, "POST", `/api/proposals/${encodeURIComponent(id)}/apply`, {});
+    console.log(JSON.stringify(out, null, 2));
+    return out;
+  }
+  const out = await apiReq(settings, "GET", `/api/proposals?limit=${encodeURIComponent(flags.limit || 30)}`);
+  console.log(JSON.stringify(out, null, 2));
+  return out;
+}
+
+export async function runCli(argv = process.argv.slice(2)) {
+  const { cmd, flags, positionals } = parseCliArgs(argv);
+  if (flags.local && ["dispatch", "list", "pull"].includes(cmd)) {
+    throw new Error(`--local is not supported for '${cmd}'`);
+  }
+  if (cmd === "init-env") return cmdInitEnv(flags);
+  if (cmd === "up") return cmdUp(flags);
   const settings = resolveCliSettings(flags);
-  switch (command) {
-    case "init-env": await cmdInitEnv(flags, settings); break;
-    case "doctor": await cmdDoctor(flags, settings); break;
-    case "redaction": await cmdRedaction(args, settings); break;
-    case "snapshots": await cmdSnapshots(args, flags, settings); break;
-    case "restore-snapshot": await cmdRestoreSnapshot(args, flags, settings); break;
-    case "health": console.log(JSON.stringify(await apiRequest(settings, "GET", "/api/health", { requireAuth: false }), null, 2)); break;
-    case "dispatch": await cmdDispatch(flags, settings); break;
-    case "list": await cmdList(flags, settings); break;
-    case "proposals": flags.status = "proposed"; await cmdList(flags, settings); break;
-    case "pull": await cmdPull(args, flags, settings); break;
-    case "push-file": await cmdPushBucketFile("files", args, settings, flags); break;
-    case "push-note": await cmdPushBucketFile("notes", args, settings, flags); break;
-    case "push-repo": await cmdPushRepo(args, settings); break;
-    default: throw new Error(`Unknown command: ${command}`);
-  }
+  if (cmd === "doctor") return cmdDoctor(settings);
+  if (cmd === "scan") return cmdScan(flags, settings);
+  if (cmd === "import") return cmdImport(flags, positionals, settings);
+  if (cmd === "push-file") return cmdPushFile(flags, positionals, settings);
+  if (cmd === "proposals") return cmdProposals(flags, positionals, settings);
+  if (cmd === "list") return console.log(JSON.stringify(await apiReq(settings, "GET", `/api/tasks?status=${encodeURIComponent(flags.status || "all")}`), null, 2));
+  if (cmd === "pull") return console.log(JSON.stringify(await apiReq(settings, "GET", `/api/tasks/${encodeURIComponent(positionals[0] || flags.id || "")}`), null, 2));
+  if (cmd === "dispatch") return console.log(JSON.stringify(await apiReq(settings, "POST", "/api/tasks", { title: flags.title || positionals[0], prompt: flags.prompt || positionals[1] || flags.title }), null, 2));
+  if (cmd === "redaction") return console.log(JSON.stringify(await apiReq(settings, flags.enabled !== undefined ? "PUT" : "GET", "/api/redaction", flags.enabled !== undefined ? { enabled: flags.enabled === "true" || flags.enabled === true } : null), null, 2));
+  if (cmd === "snapshots") return console.log(JSON.stringify(await apiReq(settings, "GET", "/api/snapshots"), null, 2));
+  if (cmd === "restore") return console.log(JSON.stringify(await apiReq(settings, "POST", `/api/snapshots/${encodeURIComponent(positionals[0] || "")}/restore`), null, 2));
+  console.log([
+    `gemini-handoff v${APP_VERSION}`,
+    `Commands:`,
+    `  up [--port 8787] [--cf-token <token>] [--no-tunnel]  Start MCP server + Cloudflare Tunnel + pairing code`,
+    `  init-env [--force]                                   Initialize .env with random tokens`,
+    `  doctor                                               Verify Node >=22 and server health`,
+    `  scan [--remote] [--home <dir>]                       Scan local editors for MCP servers & skills`,
+    `  import <uids|--all> [--remote]                       Import selected extensions (secrets auto-blocked)`,
+    `  push-file <localFile> [remotePath] [--bucket files]  Upload a UTF-8 file to workspace bucket`,
+    `  proposals [list | apply <id>]                        List or apply self-evolution proposals`,
+    `  list | pull <id> | dispatch --title ... --prompt ... Manage handoff tasks`,
+    `  redaction | snapshots | restore <id>                 Inspect redaction and restore file snapshots`,
+  ].join("\n"));
 }
 
-main().catch((err) => { console.error(`Error: ${err?.message || String(err)}`); process.exit(1); });
+if (process.argv[1] && path.resolve(process.argv[1]).endsWith("handoff-cli.mjs")) {
+  runCli().catch((err) => { console.error(err.message); process.exit(1); });
+}

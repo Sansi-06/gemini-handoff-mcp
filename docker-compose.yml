@@ -12,12 +12,8 @@ services:
       # Optional: split /api/* admin endpoints to loopback-only port 8788 on host:
       # ADMIN_HOST: "0.0.0.0"
       # ADMIN_PORT: "8788"
-      # Optional unified mounts (read-only host codebase + writable sandbox):
-      # MOUNTS: "myrepo:ro=/workspace/myrepo;files:rw=/data/files"
     volumes:
       - ./data:/data
-      # Optional: mount a host repository read-only for batch_search / quick_outline / read_slices:
-      # - /path/to/your/repo:/workspace/myrepo:ro
     ports:
       - "127.0.0.1:8787:8787"
       # - "127.0.0.1:8788:8788"

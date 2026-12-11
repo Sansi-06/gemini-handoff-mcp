@@ -5,6 +5,7 @@
 
 # Runtime data & logs
 data/
+.backup-*/
 *.log
 logs/
 

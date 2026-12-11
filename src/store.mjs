@@ -1,348 +1,258 @@
 import crypto from "node:crypto";
+import fsSync from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
-import { normalizeWritePrefixes } from "./config.mjs";
-import { sha256Hex } from "./security.mjs";
 
-const TASK_ID_RE = /^[a-zA-Z0-9_-]{3,80}$/;
-const DEFAULT_LEASE_MINUTES = 60;
-const MAX_EVENTS_PER_TASK = 100;
-const MAX_CHECKPOINTS_PER_TASK = 50;
-
-function sleep(ms) { return new Promise((resolve) => setTimeout(resolve, ms)); }
+const TASK_ID_RE = /^task_[0-9]{8}_[0-9]{6}_[a-f0-9]{4,8}$/;
+const VALID_STATUSES = new Set(["proposed", "pending", "in_progress", "needs_input", "completed", "failed", "archived"]);
+const VALID_PRIORITIES = new Set(["low", "normal", "high"]);
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 export class AsyncKeyLock {
-  constructor() { this._chains = new Map(); }
+  constructor() { this.chains = new Map(); }
   async withLock(key, fn) {
-    const prev = this._chains.get(key) || Promise.resolve();
+    const prev = this.chains.get(key) || Promise.resolve();
     let release;
-    const next = new Promise((resolve) => { release = resolve; });
-    const tail = prev.catch(() => {}).then(() => next);
-    this._chains.set(key, tail);
+    const gate = new Promise((r) => { release = r; });
+    const tail = prev.catch(() => {}).then(() => gate);
+    this.chains.set(key, tail);
     await prev.catch(() => {});
     try { return await fn(); }
-    finally { release(); if (this._chains.get(key) === tail) this._chains.delete(key); }
+    finally {
+      release();
+      if (this.chains.get(key) === tail) this.chains.delete(key);
+    }
   }
 }
 
-export async function atomicWriteBuffer(targetPath, data) {
+export async function atomicWriteBuffer(targetPath, buffer) {
   await fs.mkdir(path.dirname(targetPath), { recursive: true });
-  const tmpPath = `${targetPath}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
-  try {
-    await fs.writeFile(tmpPath, data);
-    let lastErr = null;
-    for (let attempt = 0; attempt < 4; attempt += 1) {
-      try { await fs.rename(tmpPath, targetPath); return; }
-      catch (err) {
-        lastErr = err;
-        if ((err?.code === "EPERM" || err?.code === "EBUSY") && attempt < 3) { await sleep(20 * (attempt + 1)); continue; }
-        throw err;
+  const tmp = `${targetPath}.${process.pid}.${crypto.randomBytes(6).toString("hex")}.tmp`;
+  await fs.writeFile(tmp, buffer);
+  for (let i = 0; i < 6; i += 1) {
+    try { await fs.rename(tmp, targetPath); return; }
+    catch (err) {
+      if ((err.code === "EPERM" || err.code === "EACCES" || err.code === "EBUSY") && i < 5) {
+        await sleep(30 * (i + 1));
+        continue;
       }
+      await fs.unlink(tmp).catch(() => {});
+      throw err;
     }
-    throw lastErr;
-  } catch (err) {
-    await fs.unlink(tmpPath).catch(() => {});
+  }
+}
+
+export const atomicWriteFile = (targetPath, content) =>
+  atomicWriteBuffer(targetPath, Buffer.from(String(content), "utf8"));
+
+export function atomicWriteFileSync(targetPath, content) {
+  fsSync.mkdirSync(path.dirname(targetPath), { recursive: true });
+  const tmp = `${targetPath}.${process.pid}.${crypto.randomBytes(6).toString("hex")}.tmp`;
+  fsSync.writeFileSync(tmp, Buffer.from(String(content), "utf8"));
+  try { fsSync.renameSync(tmp, targetPath); }
+  catch (err) {
+    try { fsSync.unlinkSync(tmp); } catch {}
     throw err;
   }
 }
 
-export async function atomicWriteFile(targetPath, content) {
-  await atomicWriteBuffer(targetPath, Buffer.from(String(content), "utf8"));
-}
-
 function formatTimestampId(date = new Date()) {
-  const pad = (n) => String(n).padStart(2, "0");
-  return `${date.getUTCFullYear()}${pad(date.getUTCMonth() + 1)}${pad(date.getUTCDate())}_${pad(date.getUTCHours())}${pad(date.getUTCMinutes())}${pad(date.getUTCSeconds())}`;
+  const p = (n) => String(n).padStart(2, "0");
+  return `task_${date.getUTCFullYear()}${p(date.getUTCMonth() + 1)}${p(date.getUTCDate())}_${p(date.getUTCHours())}${p(date.getUTCMinutes())}${p(date.getUTCSeconds())}_${crypto.randomBytes(2).toString("hex")}`;
 }
 
-export function normalizeTaskContract(raw) {
-  if (!raw || typeof raw !== "object") {
-    return { required_sections: [], expected_artifacts: [], max_summary_chars: null, min_content_chars: null, allowed_write_prefixes: [], strict_contract: false };
-  }
-  const toStringList = (val) => Array.isArray(val) ? [...new Set(val.map((s) => String(s ?? "").trim()).filter(Boolean))] : [];
-  const toOptionalPositiveInt = (val, max) => {
-    if (val === undefined || val === null || val === "") return null;
-    const n = Number(val);
-    return Number.isFinite(n) && n > 0 ? Math.min(max, Math.trunc(n)) : null;
+function normalizeTaskContract(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const list = (v) => (Array.isArray(v) ? v.map((x) => String(x || "").trim()).filter(Boolean).slice(0, 20) : []);
+  const out = {
+    required_sections: list(raw.required_sections),
+    required_artifacts: list(raw.required_artifacts),
+    min_chars: Number.isFinite(Number(raw.min_chars)) ? Math.max(0, Math.trunc(Number(raw.min_chars))) : 0,
+    require_citations: Boolean(raw.require_citations),
   };
-  return {
-    required_sections: toStringList(raw.required_sections),
-    expected_artifacts: toStringList(raw.expected_artifacts),
-    max_summary_chars: toOptionalPositiveInt(raw.max_summary_chars, 50_000),
-    min_content_chars: toOptionalPositiveInt(raw.min_content_chars, 1_000_000),
-    allowed_write_prefixes: normalizeWritePrefixes(raw.allowed_write_prefixes),
-    strict_contract: Boolean(raw.strict_contract),
-  };
+  return out.required_sections.length || out.required_artifacts.length || out.min_chars || out.require_citations ? out : null;
 }
 
-export function isTaskLeaseStale(task) {
-  if (task?.status !== "in_progress" || !task?.lease_expires_at) return false;
-  const expiresMs = Date.parse(task.lease_expires_at);
-  return Number.isFinite(expiresMs) && expiresMs < Date.now();
+const isTaskLeaseStale = (m, now = Date.now()) =>
+  m?.status === "in_progress" && Boolean(m.lease_expires_at && Date.parse(m.lease_expires_at) < now);
+
+function appendTaskEvent(meta, type, detail = {}) {
+  const ev = Array.isArray(meta.events) ? meta.events : [];
+  ev.push({ at: new Date().toISOString(), type, ...detail });
+  meta.events = ev.slice(-40);
 }
 
-function appendTaskEvent(task, type, actor, detail = null) {
-  if (!Array.isArray(task.events)) task.events = [];
-  task.events.push({ ts: new Date().toISOString(), type, actor: actor || "system", ...(detail ? { detail } : {}) });
-  if (task.events.length > MAX_EVENTS_PER_TASK) task.events = task.events.slice(-MAX_EVENTS_PER_TASK);
-}
+const cleanOpt = (v, max = 200) => {
+  const s = String(v ?? "").trim();
+  return s ? s.slice(0, max) : "";
+};
 
 export class TaskStore {
   constructor(tasksDir) {
     this.tasksDir = path.resolve(tasksDir);
-    this._lock = new AsyncKeyLock();
+    this.lock = new AsyncKeyLock();
   }
-  validateTaskId(taskId) {
-    if (typeof taskId !== "string" || !TASK_ID_RE.test(taskId)) throw new Error("Invalid task_id format.");
-    return taskId;
+  validateTaskId(id) {
+    if (typeof id !== "string" || !TASK_ID_RE.test(id)) throw new Error("Invalid task ID format");
+    return id;
   }
-  #metaPath(taskId) { this.validateTaskId(taskId); return path.join(this.tasksDir, `${taskId}.json`); }
-  #resultPath(taskId) { this.validateTaskId(taskId); return path.join(this.tasksDir, `${taskId}.result.md`); }
+  #metaPath(id) { return path.join(this.tasksDir, `${this.validateTaskId(id)}.json`); }
+  #resultPath(id) { return path.join(this.tasksDir, `${this.validateTaskId(id)}.result.md`); }
 
-  async #readMeta(taskId) {
-    let raw;
-    try { raw = await fs.readFile(this.#metaPath(taskId), "utf8"); }
-    catch (err) { if (err?.code === "ENOENT") throw new Error(`Task not found: ${taskId}`); throw err; }
-    const task = JSON.parse(raw);
-    task.revision = Number.isInteger(task.revision) ? task.revision : 1;
-    task.contract = normalizeTaskContract(task.contract);
-    task.checkpoints = Array.isArray(task.checkpoints) ? task.checkpoints : [];
-    task.events = Array.isArray(task.events) ? task.events : [];
-    task.result_artifacts = Array.isArray(task.result_artifacts) ? task.result_artifacts : [];
-    task.result_artifact_manifest = Array.isArray(task.result_artifact_manifest) ? task.result_artifact_manifest : [];
-    return task;
+  async #readMeta(id) {
+    try { return JSON.parse(await fs.readFile(this.#metaPath(id), "utf8")); }
+    catch (err) {
+      if (err?.code === "ENOENT") throw new Error(`Task not found: ${id}`);
+      throw err;
+    }
   }
+  async #writeMeta(meta) { await atomicWriteFile(this.#metaPath(meta.id), `${JSON.stringify(meta, null, 2)}\n`); }
 
-  async #writeMeta(task) { await atomicWriteFile(this.#metaPath(task.id), `${JSON.stringify(task, null, 2)}\n`); }
-
-  async createTask(input, { actor = "admin" } = {}) {
-    const title = String(input?.title ?? "").trim();
-    const objective = String(input?.objective ?? "").trim();
-    if (!title || !objective) throw new Error("Both 'title' and 'objective' are required");
-    const now = new Date();
-    const id = `task_${formatTimestampId(now)}_${crypto.randomBytes(2).toString("hex")}`;
-    const priority = ["low", "normal", "high"].includes(input?.priority) ? input.priority : "normal";
-    const attachedFiles = Array.isArray(input?.attached_files) ? input.attached_files.map((i) => String(i).trim()).filter(Boolean) : [];
-    const account = String(input?.account ?? "").trim().toLowerCase() || "default";
-    const rawTags = Array.isArray(input?.tags) ? input.tags.map((i) => String(i).trim()).filter(Boolean) : [];
-    const tags = [...new Set([...rawTags, ...(account !== "default" ? [`account:${account}`] : [])])];
-    const contract = normalizeTaskContract(input?.contract);
-    const task = {
-      id, revision: 1, account, title, objective,
-      instructions: String(input?.instructions ?? "").trim(),
-      output_format: String(input?.output_format ?? "Structured Markdown").trim(),
-      context: String(input?.context ?? "").trim(),
-      attached_files: attachedFiles, priority, tags, contract,
-      status: "pending", progress_percent: 0,
-      created_at: now.toISOString(), updated_at: now.toISOString(),
-      claimed_at: null, claim_note: null, lease_expires_at: null, completed_at: null, archived_at: null,
-      result_summary: null, result_sha256: null, result_bytes: null,
-      result_artifacts: [], result_artifact_manifest: [], verification: null, checkpoints: [],
-      events: [{ ts: now.toISOString(), type: "created", actor, detail: { priority, attached_count: attachedFiles.length } }],
+  async createTask({ title, prompt, context_files = [], priority = "normal", tags = [], account = "default", created_by = "cli", contract = null, thread_id = "", target_node = "" }) {
+    if (!title?.trim()) throw new Error("Task 'title' is required");
+    if (!prompt?.trim()) throw new Error("Task 'prompt' is required");
+    const id = formatTimestampId();
+    const now = new Date().toISOString();
+    const meta = {
+      id, title: title.trim(), prompt: prompt.trim(),
+      context_files: Array.isArray(context_files) ? context_files.map(String).filter(Boolean) : [],
+      priority: VALID_PRIORITIES.has(priority) ? priority : "normal",
+      tags: Array.isArray(tags) ? tags.map(String).filter(Boolean) : [],
+      account: cleanOpt(account, 64) || "default",
+      thread_id: cleanOpt(thread_id, 64) || null,
+      target_node: cleanOpt(target_node, 64) || null,
+      contract: normalizeTaskContract(contract),
+      status: "pending", created_by, created_at: now, updated_at: now,
+      claimed_by: null, claimed_at: null, lease_expires_at: null,
+      completed_at: null, summary: "", artifacts: [], checkpoints: [], events: [],
     };
-    await this.#writeMeta(task);
-    return task;
+    appendTaskEvent(meta, "created", { by: created_by });
+    await this.#writeMeta(meta);
+    return meta;
   }
 
-  async createProposal(input, { actor = "gemini_app", account = "default" } = {}) {
-    const title = String(input?.title ?? "").trim();
-    const summary = String(input?.summary ?? "").trim();
-    const planMarkdown = String(input?.plan_markdown ?? "").trim();
-    if (!title || !summary || !planMarkdown) throw new Error("'title', 'summary', and 'plan_markdown' are required");
-    const now = new Date();
-    const id = `task_${formatTimestampId(now)}_${crypto.randomBytes(2).toString("hex")}`;
-    const priority = ["low", "normal", "high"].includes(input?.priority) ? input.priority : "normal";
-    const attachedFiles = Array.isArray(input?.attached_files) ? input.attached_files.map((i) => String(i).trim()).filter(Boolean) : [];
-    const chosenAccount = String(account || input?.account || "default").trim().toLowerCase() || "default";
-    const tags = [...new Set(["proposal", "from_gemini", ...(chosenAccount !== "default" ? [`account:${chosenAccount}`] : []), ...(Array.isArray(input?.tags) ? input.tags.map((t) => String(t).trim()).filter(Boolean) : [])])];
-    await atomicWriteFile(this.#resultPath(id), planMarkdown);
-    const task = {
-      id, revision: 1, account: chosenAccount, source: "gemini_app", title, objective: summary,
-      instructions: String(input?.suggested_actions ?? "Review proposal and execute implementation.").trim(),
-      output_format: "Implementation Report and Code Deliverables", context: "",
-      attached_files: attachedFiles, priority, tags, contract: normalizeTaskContract(null),
-      status: "proposed", progress_percent: 0, created_at: now.toISOString(), updated_at: now.toISOString(),
-      claimed_at: null, claim_note: null, lease_expires_at: null, completed_at: null, archived_at: null,
-      result_summary: summary, result_sha256: sha256Hex(planMarkdown), result_bytes: Buffer.byteLength(planMarkdown, "utf8"),
-      result_artifacts: attachedFiles, result_artifact_manifest: [], verification: null, checkpoints: [],
-      events: [{ ts: now.toISOString(), type: "proposed_by_gemini", actor, detail: { priority } }],
+  async createProposal({ title, summary = "", suggested_actions = "", priority = "normal", tags = [], account = "default", proposed_by = "gemini_app" }) {
+    if (!title?.trim()) throw new Error("Proposal 'title' is required");
+    const id = formatTimestampId();
+    const now = new Date().toISOString();
+    const meta = {
+      id, title: title.trim(), prompt: String(suggested_actions || summary || title).trim(),
+      context_files: [], priority: VALID_PRIORITIES.has(priority) ? priority : "normal",
+      tags: Array.isArray(tags) ? tags.map(String).filter(Boolean) : [],
+      account: cleanOpt(account, 64) || "default",
+      status: "proposed", created_by: proposed_by, created_at: now, updated_at: now,
+      summary: String(summary || "").trim(), suggested_actions: String(suggested_actions || "").trim(),
+      artifacts: [], checkpoints: [], events: [],
     };
-    await this.#writeMeta(task);
-    return task;
+    appendTaskEvent(meta, "proposed", { by: proposed_by });
+    await this.#writeMeta(meta);
+    return meta;
   }
 
-  async listTasks({ status = "pending", limit = 20, tag = "", account = "" } = {}) {
-    await fs.mkdir(this.tasksDir, { recursive: true });
-    const entries = await fs.readdir(this.tasksDir, { withFileTypes: true });
+  async listTasks({ status = "all", limit = 50, account = "" } = {}) {
+    let entries = [];
+    try { entries = await fs.readdir(this.tasksDir, { withFileTypes: true }); }
+    catch (err) { if (err?.code === "ENOENT") return []; throw err; }
+    const wantAcc = cleanOpt(account, 64).toLowerCase();
     const tasks = [];
-    const normalizedTag = String(tag || "").trim().toLowerCase();
-    const normalizedAccount = String(account || "").trim().toLowerCase();
-    for (const entry of entries) {
-      if (!entry.isFile() || !entry.name.endsWith(".json")) continue;
+    const now = Date.now();
+    for (const e of entries) {
+      if (!e.isFile() || !e.name.endsWith(".json")) continue;
       try {
-        const task = JSON.parse(await fs.readFile(path.join(this.tasksDir, entry.name), "utf8"));
-        if (task.status === "deleted") continue;
-        if (status && status !== "all" && task.status !== status) continue;
-        const taskTags = Array.isArray(task.tags) ? task.tags : [];
-        if (normalizedTag && !taskTags.some((t) => String(t).toLowerCase() === normalizedTag)) continue;
-        if (normalizedAccount && normalizedAccount !== "all" && String(task.account || "default").toLowerCase() !== normalizedAccount) continue;
-        tasks.push({
-          id: task.id, account: task.account || "default", revision: Number.isInteger(task.revision) ? task.revision : 1,
-          title: task.title, status: task.status, priority: task.priority, tags: taskTags,
-          attached_files: task.attached_files ?? [], progress_percent: task.progress_percent ?? null,
-          lease_expires_at: task.lease_expires_at ?? null, lease_stale: isTaskLeaseStale(task),
-          created_at: task.created_at, updated_at: task.updated_at, completed_at: task.completed_at, result_summary: task.result_summary,
-        });
+        const m = JSON.parse(await fs.readFile(path.join(this.tasksDir, e.name), "utf8"));
+        if (wantAcc && wantAcc !== "all" && String(m.account || "default").toLowerCase() !== wantAcc) continue;
+        if (status !== "all" && m.status !== status) continue;
+        tasks.push({ ...m, lease_stale: isTaskLeaseStale(m, now) });
       } catch {}
     }
-    tasks.sort((a, b) => String(b.created_at).localeCompare(String(a.created_at)));
-    return tasks.slice(0, Math.max(1, Math.min(100, Number(limit) || 20)));
+    tasks.sort((a, b) => String(b.updated_at || b.created_at || "").localeCompare(String(a.updated_at || a.created_at || "")));
+    return tasks.slice(0, Math.max(1, Math.min(200, Number(limit) || 50)));
   }
 
-  async getQueueStats({ account = "" } = {}) {
-    const all = await this.listTasks({ status: "all", limit: 100, account });
-    const counts = { pending: 0, in_progress: 0, needs_input: 0, proposed: 0, completed: 0, failed: 0, archived: 0, stale_leases: 0, total: all.length };
-    for (const t of all) {
-      if (Object.prototype.hasOwnProperty.call(counts, t.status)) counts[t.status] += 1;
-      if (t.lease_stale) counts.stale_leases += 1;
-    }
-    return {
-      counts,
-      active_tasks: all.filter((t) => ["pending", "in_progress", "needs_input"].includes(t.status)).slice(0, 10).map((t) => ({
-        id: t.id, title: t.title, status: t.status, priority: t.priority, progress_percent: t.progress_percent, lease_stale: t.lease_stale,
-      })),
-    };
+  async getQueueStats(account = "") {
+    const tasks = await this.listTasks({ status: "all", limit: 200, account });
+    const counts = { proposed: 0, pending: 0, in_progress: 0, needs_input: 0, completed: 0, failed: 0, archived: 0 };
+    for (const t of tasks) if (counts[t.status] !== undefined) counts[t.status] += 1;
+    return { total: tasks.length, ...counts };
   }
 
-  async getTask(taskId, { includeResultMarkdown = true } = {}) {
-    const task = await this.#readMeta(taskId);
-    let resultMarkdown = null;
-    if (includeResultMarkdown) {
-      try { resultMarkdown = await fs.readFile(this.#resultPath(taskId), "utf8"); }
-      catch (err) { if (err?.code !== "ENOENT") throw err; }
-    }
-    return { ...task, lease_stale: isTaskLeaseStale(task), result_markdown: resultMarkdown };
+  async getTask(id) {
+    const meta = await this.#readMeta(id);
+    let result_content = null;
+    try { result_content = await fs.readFile(this.#resultPath(id), "utf8"); } catch {}
+    return { ...meta, lease_stale: isTaskLeaseStale(meta), result_content };
   }
 
-  async claimTask(taskId, note = "", { actor = "mcp", force = false, leaseMinutes = DEFAULT_LEASE_MINUTES } = {}) {
-    this.validateTaskId(taskId);
-    return this._lock.withLock(taskId, async () => {
-      const task = await this.#readMeta(taskId);
-      if (task.status === "archived") throw new Error(`Cannot claim archived task: ${taskId}`);
-      if (task.status === "completed" && !force) throw new Error(`Task ${taskId} is already completed.`);
-      const nowMs = Date.now();
-      const now = new Date(nowMs).toISOString();
-      const safeLeaseMins = Math.max(5, Math.min(24 * 60, Math.trunc(Number(leaseMinutes) || DEFAULT_LEASE_MINUTES)));
-      const prevStatus = task.status;
-      task.status = "in_progress";
-      task.claimed_at = task.claimed_at || now;
-      task.lease_expires_at = new Date(nowMs + safeLeaseMins * 60 * 1000).toISOString();
-      task.updated_at = now;
-      task.revision += 1;
-      if (note && String(note).trim()) task.claim_note = String(note).trim();
-      appendTaskEvent(task, "claimed", actor, { from: prevStatus, lease_minutes: safeLeaseMins });
-      await this.#writeMeta(task);
-      return task;
+  async claimTask(id, { claimed_by = "gemini_app", claim_note = "", lease_ms = 30 * 60 * 1000 } = {}) {
+    return this.lock.withLock(this.validateTaskId(id), async () => {
+      const meta = await this.#readMeta(id);
+      if (meta.status === "completed" || meta.status === "archived") throw new Error(`Cannot claim task in '${meta.status}' status`);
+      const now = new Date();
+      meta.status = "in_progress";
+      meta.claimed_by = claimed_by;
+      meta.claimed_at = now.toISOString();
+      meta.lease_expires_at = new Date(now.getTime() + Math.max(60_000, Number(lease_ms) || 1_800_000)).toISOString();
+      if (claim_note) meta.claim_note = String(claim_note).slice(0, 500);
+      meta.updated_at = now.toISOString();
+      appendTaskEvent(meta, "claimed", { by: claimed_by });
+      await this.#writeMeta(meta);
+      return meta;
     });
   }
 
-  async checkpointTask(taskId, { note, status = "in_progress", percent, questions = [], partial_artifacts = [], actor = "mcp", leaseMinutes = DEFAULT_LEASE_MINUTES }) {
-    this.validateTaskId(taskId);
-    const cleanNote = String(note ?? "").trim();
-    if (!cleanNote) throw new Error("Checkpoint note cannot be empty");
-    if (!["in_progress", "needs_input", "failed"].includes(status)) throw new Error(`Invalid status '${status}'`);
-    return this._lock.withLock(taskId, async () => {
-      const task = await this.#readMeta(taskId);
-      if (task.status === "archived" || task.status === "completed") throw new Error(`Cannot checkpoint task in '${task.status}' state`);
-      const nowMs = Date.now();
-      const now = new Date(nowMs).toISOString();
-      let cleanPercent = task.progress_percent ?? null;
-      if (percent !== undefined && percent !== null && percent !== "") {
-        const num = Number(percent);
-        if (Number.isFinite(num)) cleanPercent = Math.max(0, Math.min(100, Math.trunc(num)));
-      }
-      const checkpoint = {
-        ts: now, status, note: cleanNote, percent: cleanPercent,
-        questions: Array.isArray(questions) ? questions.map((q) => String(q ?? "").trim()).filter(Boolean) : [],
-        partial_artifacts: Array.isArray(partial_artifacts) ? partial_artifacts.map((a) => String(a ?? "").trim()).filter(Boolean) : [],
-        actor,
-      };
-      task.status = status;
-      task.progress_percent = cleanPercent;
-      task.updated_at = now;
-      task.revision += 1;
-      task.lease_expires_at = status === "in_progress"
-        ? new Date(nowMs + Math.max(5, Math.min(1440, Math.trunc(Number(leaseMinutes) || DEFAULT_LEASE_MINUTES))) * 60 * 1000).toISOString()
-        : null;
-      task.checkpoints.push(checkpoint);
-      if (task.checkpoints.length > MAX_CHECKPOINTS_PER_TASK) task.checkpoints = task.checkpoints.slice(-MAX_CHECKPOINTS_PER_TASK);
-      appendTaskEvent(task, `checkpoint:${status}`, actor, { percent: cleanPercent });
-      await this.#writeMeta(task);
-      return { task, checkpoint };
-    });
-  }
-
-  async submitTaskResult(taskId, { summary, content, artifacts = [], artifact_manifest = [], verification = null, actor = "mcp" }) {
-    this.validateTaskId(taskId);
-    const cleanSummary = String(summary ?? "").trim();
-    const cleanContent = String(content ?? "");
-    if (!cleanSummary || !cleanContent.trim()) throw new Error("Both 'summary' and 'content' are required");
-    return this._lock.withLock(taskId, async () => {
-      const task = await this.#readMeta(taskId);
-      if (task.status === "archived") throw new Error(`Cannot submit result for archived task: ${taskId}`);
+  async checkpointTask(id, { summary = "", percent = null, questions = [], status = null, actor = "gemini_app" } = {}) {
+    return this.lock.withLock(this.validateTaskId(id), async () => {
+      const meta = await this.#readMeta(id);
       const now = new Date().toISOString();
-      await atomicWriteFile(this.#resultPath(taskId), cleanContent);
-      task.status = "completed";
-      task.progress_percent = 100;
-      task.lease_expires_at = null;
-      task.completed_at = now;
-      task.updated_at = now;
-      task.revision += 1;
-      task.result_summary = cleanSummary;
-      task.result_sha256 = sha256Hex(cleanContent);
-      task.result_bytes = Buffer.byteLength(cleanContent, "utf8");
-      task.result_artifacts = Array.isArray(artifacts) ? artifacts.map((i) => String(i).trim()).filter(Boolean) : [];
-      task.result_artifact_manifest = Array.isArray(artifact_manifest) ? artifact_manifest : [];
-      task.verification = verification;
-      appendTaskEvent(task, "completed", actor, { result_bytes: task.result_bytes });
-      await this.#writeMeta(task);
-      return { ...task, result_file: `${taskId}.result.md` };
+      const nextStatus = status && VALID_STATUSES.has(status) ? status : (Array.isArray(questions) && questions.length ? "needs_input" : "in_progress");
+      meta.status = nextStatus;
+      if (summary) meta.summary = String(summary).slice(0, 2000);
+      const cp = { at: now, actor, summary: String(summary || "").slice(0, 1000), ...(Number.isFinite(Number(percent)) ? { percent: Math.max(0, Math.min(100, Number(percent))) } : {}), ...(Array.isArray(questions) && questions.length ? { questions: questions.map(String) } : {}) };
+      meta.checkpoints = [...(meta.checkpoints || []), cp].slice(-30);
+      meta.updated_at = now;
+      appendTaskEvent(meta, "checkpoint", { by: actor, status: nextStatus });
+      await this.#writeMeta(meta);
+      return meta;
     });
   }
 
-  async reopenTask(taskId, { message = "", actor = "admin" } = {}) {
-    this.validateTaskId(taskId);
-    return this._lock.withLock(taskId, async () => {
-      const task = await this.#readMeta(taskId);
-      if (task.status === "archived") throw new Error(`Cannot reopen archived task: ${taskId}`);
+  async submitTaskResult(id, { summary = "", content = "", artifacts = [], status = "completed", actor = "gemini_app" } = {}) {
+    return this.lock.withLock(this.validateTaskId(id), async () => {
+      const meta = await this.#readMeta(id);
       const now = new Date().toISOString();
-      task.status = "pending";
-      task.lease_expires_at = null;
-      task.updated_at = now;
-      task.revision += 1;
-      if (String(message ?? "").trim()) {
-        const block = `[Operator follow-up ${now}]\n${String(message).trim()}`;
-        task.context = task.context ? `${task.context}\n\n${block}` : block;
-      }
-      appendTaskEvent(task, "reopened", actor);
-      await this.#writeMeta(task);
-      return task;
+      meta.status = status === "failed" ? "failed" : "completed";
+      meta.summary = String(summary || "").trim();
+      meta.artifacts = Array.isArray(artifacts) ? artifacts.map(String).filter(Boolean) : [];
+      meta.completed_at = now;
+      meta.updated_at = now;
+      appendTaskEvent(meta, "submitted", { by: actor, status: meta.status });
+      if (content) await atomicWriteFile(this.#resultPath(id), String(content));
+      await this.#writeMeta(meta);
+      return meta;
     });
   }
 
-  async archiveTask(taskId, { actor = "admin" } = {}) {
-    this.validateTaskId(taskId);
-    return this._lock.withLock(taskId, async () => {
-      const task = await this.#readMeta(taskId);
-      const now = new Date().toISOString();
-      task.status = "archived";
-      task.lease_expires_at = null;
-      task.archived_at = now;
-      task.updated_at = now;
-      task.revision += 1;
-      appendTaskEvent(task, "archived", actor);
-      await this.#writeMeta(task);
-      return task;
+  async reopenTask(id, { actor = "admin" } = {}) {
+    return this.lock.withLock(this.validateTaskId(id), async () => {
+      const meta = await this.#readMeta(id);
+      meta.status = "pending";
+      meta.claimed_by = null;
+      meta.lease_expires_at = null;
+      meta.updated_at = new Date().toISOString();
+      appendTaskEvent(meta, "reopened", { by: actor });
+      await this.#writeMeta(meta);
+      return meta;
+    });
+  }
+
+  async archiveTask(id, { actor = "admin" } = {}) {
+    return this.lock.withLock(this.validateTaskId(id), async () => {
+      const meta = await this.#readMeta(id);
+      meta.status = "archived";
+      meta.updated_at = new Date().toISOString();
+      appendTaskEvent(meta, "archived", { by: actor });
+      await this.#writeMeta(meta);
+      return meta;
     });
   }
 }

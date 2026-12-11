@@ -1,0 +1,132 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Gemini Handoff MCP — 扩展目录控制台</title>
+<style>
+  body { font-family: system-ui, -apple-system, sans-serif; max-width: 920px; margin: 24px auto; padding: 0 16px; color: #111827; }
+  h1 { font-size: 20px; margin: 0 0 12px; }
+  h3 { font-size: 15px; margin: 0 0 8px; }
+  .bar { display: flex; gap: 8px; margin-bottom: 14px; flex-wrap: wrap; }
+  input[type="password"], input[type="text"] { flex: 1; min-width: 220px; padding: 8px; border: 1px solid #d1d5db; border-radius: 6px; }
+  button { padding: 8px 14px; border: 0; border-radius: 6px; background: #2563eb; color: #fff; cursor: pointer; }
+  button.sec { background: #374151; }
+  .card { border: 1px solid #e5e7eb; border-radius: 8px; padding: 12px; margin-bottom: 12px; }
+  .row { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 6px 0; border-bottom: 1px solid #f3f4f6; }
+  .row:last-child { border-bottom: 0; }
+  .muted { color: #6b7280; font-size: 13px; }
+  .code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 18px; font-weight: 700; letter-spacing: 1px; background: #f3f4f6; padding: 4px 10px; border-radius: 6px; }
+  .tag { display: inline-block; font-size: 12px; padding: 2px 6px; border-radius: 4px; background: #eff6ff; color: #1d4ed8; margin-right: 6px; }
+</style>
+</head>
+<body>
+  <h1>扩展目录控制台 (v1.6.0)</h1>
+  <div class="bar">
+    <input id="tok" type="password" placeholder="输入 ADMIN_TOKEN" />
+    <button id="loadBtn" type="button">加载目录</button>
+    <button id="scanBtn" class="sec" type="button">扫描本地扩展</button>
+  </div>
+
+  <div class="card">
+    <h3>快速配对（2 分钟一次性配对码）</h3>
+    <div class="bar">
+      <input id="pubUrl" type="text" placeholder="可选：公网 URL（留空使用服务端 PUBLIC_BASE_URL）" />
+      <button id="pairBtn" type="button">生成配对码</button>
+    </div>
+    <div id="pairOut" class="muted">点击“生成配对码”签发一次性配对码。</div>
+  </div>
+
+  <div id="scanBox" class="card" style="display:none">
+    <h3>本地扫描候选扩展</h3>
+    <div id="scanOut" class="muted"></div>
+    <div class="bar" style="margin-top:10px;margin-bottom:0">
+      <button id="importBtn" type="button">导入选中项</button>
+    </div>
+  </div>
+
+  <div id="out" class="muted">请输入 ADMIN_TOKEN 后点击加载。</div>
+  <script>
+    function esc(s) {
+      return String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+    }
+    function getTok() { return document.getElementById('tok').value.trim(); }
+
+    document.getElementById('loadBtn').addEventListener('click', loadCatalog);
+    document.getElementById('scanBtn').addEventListener('click', scanExtensions);
+    document.getElementById('importBtn').addEventListener('click', importSelected);
+    document.getElementById('pairBtn').addEventListener('click', issuePairCode);
+
+    async function loadCatalog() {
+      const res = await fetch('/api/ext/catalog', { headers: { Authorization: 'Bearer ' + getTok() } });
+      if (!res.ok) { document.getElementById('out').textContent = '加载失败: HTTP ' + res.status; return; }
+      const data = await res.json();
+      const el = document.getElementById('out');
+      el.innerHTML =
+        '<div class="card"><h3>Plugins (' + Number(data.plugins.length) + ')</h3>' +
+        data.plugins.map(p => '<div class="row"><span><b>' + esc(p.name) + '</b> — ' + esc(p.description) + '</span><button type="button" data-plug-id="' + esc(p.id) + '" data-next-enabled="' + (!p.enabled ? '1' : '0') + '">' + (p.enabled ? '停用' : '启用') + '</button></div>').join('') +
+        '</div><div class="card"><h3>Skills (' + Number(data.skills.length) + ')</h3>' +
+        data.skills.map(s => '<div class="row"><span><b>' + esc(s.name) + '</b>: ' + esc(s.description) + '</span></div>').join('') +
+        '</div><div class="card"><h3>External MCP Servers (' + Number(data.mcp_servers.length) + ')</h3>' +
+        data.mcp_servers.map(m => '<div class="row"><span><b>' + esc(m.name) + '</b> (' + Number(m.tool_count || 0) + ' tools)</span><span>' + (m.ready ? '就绪' : '未就绪') + '</span></div>').join('') + '</div>';
+      el.querySelectorAll('button[data-plug-id]').forEach(btn => {
+        btn.addEventListener('click', () => togglePlug(btn.dataset.plugId, btn.dataset.nextEnabled === '1'));
+      });
+    }
+
+    async function togglePlug(id, enabled) {
+      await fetch('/api/ext/plugins/toggle', { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + getTok() }, body: JSON.stringify({ plugin_id: id, enabled }) });
+      loadCatalog();
+    }
+
+    async function issuePairCode() {
+      const pairOut = document.getElementById('pairOut');
+      const publicUrl = document.getElementById('pubUrl').value.trim();
+      const res = await fetch('/api/pair', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + getTok() },
+        body: JSON.stringify(publicUrl ? { public_url: publicUrl } : {}),
+      });
+      if (!res.ok) { pairOut.textContent = '签发失败: HTTP ' + res.status; return; }
+      const d = await res.json();
+      pairOut.innerHTML =
+        '<div class="row"><span>配对码：<span class="code">' + esc(d.code) + '</span></span>' +
+        '<span class="muted">模式: ' + esc(d.mode) + (d.mcp_url ? ' · MCP: ' + esc(d.mcp_url) : '') + '</span></div>';
+    }
+
+    async function scanExtensions() {
+      const box = document.getElementById('scanBox');
+      const scanOut = document.getElementById('scanOut');
+      box.style.display = 'block';
+      scanOut.textContent = '正在扫描本地编辑器扩展...';
+      const res = await fetch('/api/ext/scan', { headers: { Authorization: 'Bearer ' + getTok() } });
+      if (!res.ok) { scanOut.textContent = '扫描失败: HTTP ' + res.status; return; }
+      const data = await res.json();
+      const list = Array.isArray(data.candidates) ? data.candidates : [];
+      if (!list.length) { scanOut.textContent = '未发现可导入的本地 MCP 或 Skill。'; return; }
+      scanOut.innerHTML = list.map(c =>
+        '<div class="row"><label style="display:flex;align-items:center;gap:8px;cursor:pointer">' +
+        '<input type="checkbox" class="scan-chk" value="' + esc(c.uid) + '" checked />' +
+        '<span class="tag">' + esc(c.kind) + '</span>' +
+        '<b>' + esc(c.name) + '</b> <span class="muted">(' + esc(c.source) + ')</span>' +
+        '</label><span class="muted">' + (c.blocked_secrets ? '已拦截 ' + Number(c.blocked_secrets) + ' 个密钥' : '无敏感项') + '</span></div>'
+      ).join('');
+    }
+
+    async function importSelected() {
+      const uids = [...document.querySelectorAll('.scan-chk:checked')].map(el => el.value);
+      const scanOut = document.getElementById('scanOut');
+      if (!uids.length) { scanOut.textContent = '请至少勾选一项后再导入。'; return; }
+      const res = await fetch('/api/ext/import', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + getTok() },
+        body: JSON.stringify({ selected_uids: uids }),
+      });
+      if (!res.ok) { scanOut.textContent = '导入失败: HTTP ' + res.status; return; }
+      const data = await res.json();
+      scanOut.textContent = '已导入 ' + Number(data.imported_count || 0) + ' 项扩展。';
+      loadCatalog();
+    }
+  </script>
+</body>
+</html>

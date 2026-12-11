@@ -12,15 +12,17 @@ description: >-
 
 Use this skill to separate **Control Plane (Cloud Gemini APP: Deep Research, Pro Thinking, Native Voice & Image Suite)** from **Data Plane (Local Coding Agent: file edits, tests, git, terminal execution)**.
 
-> **Prerequisite**: Install `gemini-handoff` globally (`npm link` inside the repo) or invoke via `node <path-to-repo>/cli/handoff-cli.mjs`.
+> **Prerequisite**: Install `gemini-handoff` globally (`npm link` inside the repo) or invoke via `node <path-to-repo>/cli/handoff-cli.mjs`. Start the server (`gemini-handoff up` for one-command tunnel + pairing, or `npm start` for manual mode) with `ADMIN_TOKEN` configured in `.env` — all task commands run through the authenticated HTTP API so security checks and audit logs are always enforced.
 
-## 1. Check Connectivity & Environment
+## 1. Check Connectivity, State & Extensions
 
 ```bash
 gemini-handoff doctor
 ```
 
-Use `gemini-handoff health` for a quick ping, and `gemini-handoff redaction [status|on|off]` to inspect or toggle secret redaction at runtime. For local-only storage without a running server, append `--local` to `dispatch`, `list`, and `pull`.
+- Use `gemini-handoff health` for a quick ping, and `gemini-handoff redaction [status|on|off]` to inspect or toggle secret redaction at runtime.
+- In hosted relay mode (`HOSTED_MODE=true`), `doctor` also verifies `/api/channel/status` and prints online device `node_id` values.
+- To bring local Skills, MCP servers, or Plugins into Gemini APP (`v1.5.0+`), run `gemini-handoff scan` and selectively import with `gemini-handoff import --select <uid1,uid2>` (or use `/ui/extensions`).
 
 ## 2. Push Minimal Context (Read-Only Sandbox)
 
@@ -34,6 +36,8 @@ gemini-handoff push-repo "<local_repo_dir>" "<repo_name>"
 
 ## 3. Dispatch Task to Gemini APP
 
+For simple tasks, pass flags directly:
+
 ```bash
 gemini-handoff dispatch \
   --title "<short_title>" \
@@ -43,11 +47,36 @@ gemini-handoff dispatch \
   --priority normal
 ```
 
-For long contexts or multiline background material, write it to a UTF-8 file and pass `--context-file ./context.md`.
+For complex prompts, multiline Markdown, quotes/backslashes on **Windows PowerShell**, or structured `contract` constraints, write a UTF-8 JSON spec file and pass `--spec-file` (explicit CLI flags override spec fields):
 
-Paste the printed 1-line `@GeminiHandoff` prompt into Gemini APP so Gemini executes the low-turn 6-tool workflow:
+```powershell
+# Windows PowerShell tip: write UTF-8 explicitly so Chinese/Unicode text is never corrupted
+@'
+{
+  "title": "Architecture review",
+  "objective": "Compare auth flows and recommend a safe implementation",
+  "instructions": "Cite exact file paths and line ranges.",
+  "attached_files": ["notes/spec.md"],
+  "priority": "high",
+  "tags": ["architecture", "security"],
+  "account": "acc1"
+}
+'@ | Set-Content -Path ./task.spec.json -Encoding utf8
+
+gemini-handoff dispatch --spec-file ./task.spec.json
+```
+
+For multi-device hosted relay setups (`HOSTED_MODE=true`), target a specific online machine with `--node-id` (or `"target_node_id"` in `task.spec.json`):
+
+```bash
+gemini-handoff dispatch --spec-file ./task.spec.json --node-id desktop-win
+```
+
+For additional multiline background material, you can also pass `--context-file ./context.md` (or `"context_file"` in the spec JSON).
+
+Paste the printed 1-line prompt into Gemini APP (replacing `@GeminiHandoff` with your actual connector name) so Gemini executes the compact low-turn workflow (5 base tools + optional `ext_invoke` / `cli_run` + `harness://state/*` live views):
 1. `handoff_task(action="pull", task_id="...", claim=true)` to inspect and claim the task.
-2. `workspace_brief` -> `batch_search` / `quick_outline` -> `read_slices` to inspect mounted code/notes within the 8.8 KB inline budget.
+2. `workspace_brief` (or `read_slices` on `harness://state/overview`) -> `batch_search` -> `read_slices` (combining `outlines` + `slices` in one call within the 8.8 KB inline budget).
 3. `apply_edits` (only on `:rw` mounts, with pre-write snapshots) if writing deliverables.
 4. `handoff_task(action="push", mode="submit", task_id="...", ...)` to submit the summary and report.
 
@@ -82,7 +111,7 @@ When `MCP_ACCOUNT_KEYS=acc1:<key1>,acc2:<key2>` is configured on the server (`TE
 
 ```bash
 gemini-handoff push-file "<local_file>" "<remote_rel_path>" --account acc1
-gemini-handoff dispatch --title "..." --objective "..." --account acc1
+gemini-handoff dispatch --spec-file ./task.spec.json --account acc1
 gemini-handoff list --account acc1
 gemini-handoff proposals --account acc2
 ```

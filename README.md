@@ -1,196 +1,156 @@
 <p align="center">
-  <img src="./assets/logo.svg" alt="Gemini Handoff MCP Logo" width="128" height="128" />
+  <img src="./assets/logo.svg" alt="Gemini Handoff MCP" width="96" />
 </p>
 
 <h1 align="center">Gemini Handoff MCP</h1>
 
 <p align="center">
-  <strong>Turn Google Gemini APP (web &amp; mobile) into a planning brain for your local codebase — safely read code, keep auto-snapshots on writes, and hand tasks back and forth with local coding agents.</strong><br/>
-  Zero-dependency MCP server &amp; CLI built first for <strong>Google Gemini APP</strong> (standard MCP/OAuth 2.1, potentially compatible with Claude.ai / ChatGPT custom connectors — untested).
+  <strong>English</strong> | <a href="./README.zh-CN.md">简体中文</a> ·
+  <a href="./CHANGELOG.md">Changelog</a> ·
+  <a href="./SECURITY.md">Security</a> ·
+  <a href="./skills/gemini-handoff/SKILL.md">Local Agent Skill</a>
 </p>
 
-<p align="center">
-  <img src="https://img.shields.io/badge/Node.js-%3E%3D22.0.0-339933?logo=node.js&logoColor=white" alt="Node.js >= 22" />
-  <img src="https://img.shields.io/badge/Dependencies-Zero-4285F4" alt="Zero Dependencies" />
-  <img src="https://img.shields.io/badge/Protocol-MCP%20Streamable%20HTTP-EA4335" alt="MCP Streamable HTTP" />
-  <img src="https://img.shields.io/badge/License-MIT-34A853" alt="MIT License" />
-</p>
+**Connect Google Gemini APP to your local workspace, tools, and coding agents—safely and without extra bloat.**
 
-<p align="center">
-  <strong>English</strong> | <a href="./README.zh-CN.md">简体中文</a>
-</p>
+Cloud models excel at deep research, architecture planning, and digesting large specs, while actual file edits, tests, logs, and local tools live on your machine. `gemini-handoff-mcp` is a **zero-dependency** Node.js (ESM) Streamable HTTP MCP server that bridges the two: Gemini APP reads only the directories you mount, invokes only the local Skills / MCP servers / plugins you choose to import, and stays strictly within tight bandwidth and permission boundaries.
 
 ---
 
-## What is this? Why build it?
+## Highlights (v1.6.0)
 
-People using **Google Gemini APP** (Deep Research, Pro reasoning, mobile voice) hit an obvious gap: Gemini in the browser or on your phone cannot see your local code or notes, while local coding agents (Antigravity, Claude Code, Codex, Cursor) can edit files and run tests but can't pick up ideas and research straight from your Gemini APP sessions.
-
-**Gemini Handoff MCP** connects both sides with 4 priorities:
-1. **Zero dependencies, zero setup bloat**: Pure Node.js >= 22. No `npm install`, runs in two commands.
-2. **Read-only code safety + auto-snapshots on writes**: Unified `MOUNTS` enforce `:ro` vs `:rw` boundaries with `.env`, private keys, and `node_modules` automatically blocked. Workspace edits (`apply_edits`) support atomic multi-file hunks, CRLF/BOM preservation, and pre-write snapshots recoverable via CLI.
-3. **Two-way async task handoff (mobile ↔ desktop)**: Dispatch scoped research tasks from your terminal to Gemini APP, or brainstorm on your phone and call `handoff_task(action="push", mode="propose", ...)` so your local coding agent can `pull` the work item when you're back at your desk.
-4. **100% official Custom Apps protocol (zero browser scripts)**: Uses Google's official MCP Streamable HTTP & OAuth 2.1 spec (theoretically compatible with Claude.ai / ChatGPT custom connectors, **untested on those two clients**). No DOM injection, no cookie scraping — works on both mobile and web without account-ban risk.
-
-### How is this different from alternatives?
-
-| Approach | Examples | Limitation | Where Gemini Handoff MCP fits |
-| :--- | :--- | :--- | :--- |
-| **Local CLI calling Gemini** | `pal-mcp-server`, `gemini-mcp-tool` | Works from desktop terminals only; **unusable from mobile Gemini APP** | Reversed flow: puts Gemini APP (mobile/web) in the driver's seat |
-| **Browser extensions / cookie scrapers** | `MCP-SuperAssistant`, `Gemini-API` | Desktop-only, breaks when Google changes DOM, cookie scraping risks bans | **Official Custom Apps protocol** (standard-compatible, untested on other clients), mobile-ready, zero DOM hacks |
-| **All-in-one desktop control bags** | `Desktop UI automation MCPs` | Bundles dozens of unrelated desktop/camera/UI tools with weak guardrails | **Focused 6-tool batched surface**: unified `ro/rw` mounts, 8.8 KB inline budget, atomic edits & pre-write snapshots |
-| **Generic remote filesystem MCP** | Filesystem MCP + proxy | File I/O only; no task queue, mobile proposals, or agent handoff workflow | Built specifically for **safe async task handoff** with a CLI, Agent Skill, and boundary protection |
-
-> **Why is a public HTTPS URL required?**  
-> Google Gemini APP runs on Google's servers and cannot reach `127.0.0.1` on your laptop directly. Exposing your local port through a tunnel (`cloudflared` or `tailscale funnel`) keeps **100% of your files on your own machine — no cloud VPS needed.**
+- **One-Click Cross-Platform Install & Pairing (`install.sh` / `install.ps1`)**: Install the CLI globally, initialize `.env`, launch `cloudflared`, and issue a single-use 2-minute pairing code—or connect via `CLOUDFLARE_TUNNEL_TOKEN` for a permanent custom domain.
+- **Open Harness State Tree (`state/*`) & Self-Evolution**: Inspect live redacted runtime files (`state/INDEX.md`, `state/live/*`, `state/traces/recent.jsonl`) via `read_slices` / `batch_search`, execute JSON-RPC 2.0 parallel batches, and review self-evolution proposals via `proposals` / `/api/proposals`.
+- **Zero Dependencies, One-Command Startup**: Runs on Node.js built-ins alone. Run `gemini-handoff up` to initialize `.env`, start the server, launch a Cloudflare HTTPS tunnel, and generate a single-use 2-minute pairing code—or set `CLOUDFLARE_TUNNEL_TOKEN` for a permanent custom domain.
+- **Fixed 7-Tool Surface + Open Harness State Tree**: Keeps the static MCP tool list compact—5 base tools (`workspace_brief`, `batch_search`, `read_slices`, `apply_edits`, `handoff_task`) plus 2 optional extension tools (`ext_invoke`, `cli_run`). Live runtime telemetry and state are exposed without adding tools via 6 read-only `harness://state/*` views (`overview`, `jobs`, `nodes`, `mcp-pool`, `approvals`, `telemetry`) over both MCP `resources/read` and `read_slices`.
+- **Bring Your Existing Local Extensions**: Scans installed Skills (`SKILL.md`), MCP servers, and plugins across Claude Desktop, Claude Code, Cursor, Antigravity, Gemini CLI, VS Code, and Windsurf, alongside curated presets. Nothing is imported automatically—you pick what you want in `/ui/extensions` or via CLI, and plaintext API keys are intercepted before import.
+- **Low Bandwidth & Fewer Round-Trips**:
+  - `read_slices` combines symbol outlines (`outlines`) and line slices (`slices`) within an `8.8 KB` default inline cap; `ext_invoke` batches 1–10 `parallel` or `sequence` steps in one call.
+  - Bidirectional Brotli / Gzip compression and `TCP_NODELAY` cut core RPC wire bytes by **66.4%** compared to `v1.4.2`, with hot-path caching for repeated queries.
+- **Safe by Default**:
+  - Strict mount allowlist (`MOUNTS`), read-only by default, and automatic pre-write snapshots on `:rw` mounts for instant rollback.
+  - Automatic secret redaction in tool outputs and logs; high-risk CLI or external MCP actions require SHA-256 payload-bound `approval_id` confirmation (`once` / `session` / `persist` / `deny`, with `persist` blocked on sensitive targets like project `.env`).
+- **Opt-In Extensions (Lazy-Loaded, Zero Idle Overhead)**:
+  - **Hosted Multi-Device Relay (`HOSTED_MODE=true`)**: Connect multiple local machines over a single-port reverse tunnel and route calls by `node_id`.
+  - **Built-In Local ACP Coding Agent (`LOCAL_AGENT_ENABLED=true`)**: Run local coding agents (`acp:agy`, `acp:gemini`, `acp:claude`, `acp:codex`, `acp:cursor`, `acp:opencode`) inside isolated git worktrees; modules are instantiated only when enabled.
 
 ---
 
-## 1. Run Locally in 3 Minutes (No Cloud Server Needed)
+## Quick Start
 
-> Requirement: **Node.js >= 22.0.0** (zero third-party dependencies — skip `npm install`).
+### 1. Prerequisites
 
-### Step 1: Start the local server
+- Node.js `>= 22` (`22+` / `24+` recommended)
+
+### 2. One-Click Install (`install.sh` / `install.ps1`)
+
+**macOS / Linux:**
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Sansi-06/gemini-handoff-mcp/main/install.sh | bash
+gemini-handoff up
+```
+
+**Windows (PowerShell):**
+
+```powershell
+irm https://raw.githubusercontent.com/Sansi-06/gemini-handoff-mcp/main/install.ps1 | iex
+gemini-handoff up
+```
+
+Or run manually from source:
 
 ```bash
 git clone https://github.com/Sansi-06/gemini-handoff-mcp.git
 cd gemini-handoff-mcp
+node cli/handoff-cli.mjs up
+```
 
-# Optional: register `gemini-handoff` globally (or run `node cli/handoff-cli.mjs`)
+Or link the CLI globally first:
+
+```bash
 npm link
+gemini-handoff up
+```
 
-# Generate .env secrets and sandbox directories
-gemini-handoff init-env
+The command prints:
+- Local management console: `http://127.0.0.1:8787/ui/extensions` (scan/import & connection guide)
+- Public HTTPS tunnel URL and a 2-minute single-use pairing code (`XXXX-XXXX`) for connecting Gemini APP.
 
-# Start the server (listens on 127.0.0.1:8787 by default)
+> **Persistent Setup**: Create a free Cloudflare Zero Trust tunnel token and save it as `CLOUDFLARE_TUNNEL_TOKEN` in `.env` (or pass `--cf-token`) so restarts keep a fixed domain.
+
+### 3. Manual Configuration
+
+```bash
+cp .env.example .env
+# Edit .env and set at least OWNER_PASSPHRASE, ADMIN_TOKEN, and MOUNTS
+# Keep TRUST_PROXY=true when running behind Cloudflare Tunnel or a reverse proxy
 npm start
 ```
 
-### Step 2: Expose a public HTTPS endpoint
-
-Pick either option to tunnel `127.0.0.1:8787`:
-
-- **Option A — 30-second zero-signup trial (`cloudflared`)**:
-  ```bash
-  cloudflared tunnel --url http://127.0.0.1:8787
-  ```
-  This prints a temporary `https://xxx.trycloudflare.com` URL.
-  > Note: Quick Tunnel subdomains change on every restart and are meant for quick testing only. Use Option B for daily workflows.
-- **Option B — Persistent HTTPS URL (Recommended: `Tailscale Funnel` or your own domain)**:
-  ```bash
-  tailscale funnel 8787
-  ```
-  Gives you a permanent `https://<machine>.<tailnet>.ts.net` URL that never changes, or use a Cloudflare Named Tunnel with your own domain.
-
-### Step 3: Add the connector in Google Gemini APP
-
-> Prerequisite: Personal Google account with **Custom apps** visible under **Settings → Connected Apps** (English UI / Keep Activity may be required depending on region).
-
-1. Open `https://gemini.google.com` → **Settings** → **Connected Apps** → **Custom apps**.
-2. Enter your endpoint URL (pick one):
-   - **OAuth 2.1 login**: Enter `https://<your-domain>/mcp`, then approve using the `OWNER_PASSPHRASE` from `.env`.
-   - **Direct path-key URL (no OAuth popup)**: Set `MCP_ACCOUNT_KEYS=acc1:your-long-secret` in `.env`, enter `https://<your-domain>/mcp/u/your-long-secret`, and choose **No authentication**.
-
-> **Time-saving tip (skip typing `@MCP` every time)**:  
-> Consumer Gemini APP enforces turn-based security — an external MCP cannot wake up an idle chat without a user message (this project intentionally avoids browser DOM auto-click scripts). Create a reusable custom instruction / Gem / Gemini Skill in Gemini APP (depending on your account's current entry point) with instructions like: *"Whenever I say `go`, call `handoff_task(action="pull", claim=true)`, inspect mounted files with `workspace_brief` / `batch_search` / `read_slices`, and call `handoff_task(action="push", mode="submit", ...)`."* Then opening it and typing **`go`** starts the workflow immediately.
+> Since `v1.2.1`, all CLI commands talk to the authenticated HTTP API using `ADMIN_TOKEN` and support `--spec-file` for UTF-8 JSON task specs (especially helpful on Windows PowerShell or multiline prompts).
 
 ---
 
-## 2. Mount Local Code & Notes Directly (No Upload Needed)
-
-When running on your own machine, configure unified `MOUNTS` in `.env` (`name[:ro|rw]=/path`, semicolon-separated or JSON; default mode is `ro`):
-
-```env
-# Unified mounts: read-only repos/notes + writable sandbox
-MOUNTS=myapp:ro=/path/to/your/project;obsidian:ro=/path/to/your/notes;work:rw=/path/to/your/sandbox-workspace
-```
-
-> **Backward compatibility**: Legacy `FILES_ROOT`, `NOTES_ROOT`, `REPOS_ROOT`, `REPO_MOUNTS`, and `NOTE_MOUNTS` in `v1.0.x`/`v1.1.x` `.env` files are still automatically recognized and mapped into unified mounts.
-
----
-
-## 3. Two-Way Task Handoff CLI
-
-If you just want Gemini to read mounted folders in chat, you are already done.  
-To dispatch scoped async tasks between your **local coding agent** (via [skills/gemini-handoff/SKILL.md](./skills/gemini-handoff/SKILL.md)) and **Gemini APP**:
+## Common CLI Commands
 
 ```bash
-# 1. Run full environment & MCP handshake diagnostics (or quick ping with `health`)
+# Auto-init .env, start server, and open Cloudflare tunnel
+gemini-handoff up
+
+# Discover local Skills / MCP servers / Plugins (read-only scan)
+gemini-handoff scan
+# Import selected entries by UID
+gemini-handoff import --select <uid1,uid2>
+
+# Connectivity and environment diagnostics
 gemini-handoff doctor
+gemini-handoff health
 
-# 2. (Optional, for remote server setups) Upload reference context or read-only repo files
-gemini-handoff push-file ./spec.md research/spec.md --account acc1
-gemini-handoff push-repo ./my-project my-project
+# Inspect or toggle runtime secret redaction
+gemini-handoff redaction status
 
-# 3. Dispatch a task (prints a 1-line prompt for Gemini APP)
-gemini-handoff dispatch \
-  --title "Architecture research" \
-  --objective "Compare auth options and recommend an implementation" \
-  --attach research/spec.md \
-  --account acc1
-
-# 4. Pull distilled results back locally
-gemini-handoff list --status completed --account acc1
+# Push context, dispatch a task, and pull distilled results
+gemini-handoff push-file ./notes.md notes/notes.md
+gemini-handoff dispatch --title "Auth review" --objective "Audit token boundaries" --attach notes/notes.md
+gemini-handoff list --status completed
 gemini-handoff pull <task_id> --out ./result.md
 
-# 5. Review & pull proposals initiated from mobile/web Gemini APP
-gemini-handoff proposals
-gemini-handoff pull <proposed_task_id>
-
-# 6. Toggle secret redaction at runtime or restore pre-write snapshots
-gemini-handoff redaction status
-gemini-handoff redaction off   # or `on` (startup flags: `--no-redaction`, `--profile=compact|minimal`, `--tools=...`)
+# List and restore pre-write snapshots
 gemini-handoff snapshots
 gemini-handoff restore-snapshot <snapshot_id>
 ```
 
 ---
 
-## 4. Tools Exposed to Gemini APP (6 Batched Compound Tools)
+## MCP Tools & State Views
 
-All tool responses are capped at **8.8 KB UTF-8** by default (`MCP_INLINE_BUDGET_BYTES=8800`), with `workspace_brief` capped at **1.5 KB** (`MCP_BRIEF_BUDGET_BYTES=1536`) to keep cloud reasoning turns fast and token-efficient.
-
-| Tool | Purpose |
-| :--- | :--- |
-| `workspace_brief` | One-shot ≤1.5 KB snapshot: active `ro/rw` mounts, 2-level directory tree, git status (for `.git` mounts), redaction status, and pending task queue |
-| `batch_search` | Run up to 20 concurrent queries (`text`, `regex`, `glob`, `fuzzy`, or read-only `git`) — uses `rg` when available with pure Node.js fallback |
-| `quick_outline` | Extract multi-language symbols & Markdown heading line ranges across up to 40 files |
-| `read_slices` | Batch-read up to 20 file line ranges with `sha256` fingerprints |
-| `apply_edits` | Atomic (or `best_effort`) multi-file hunk edits/writes on `:rw` mounts, preserving CRLF/BOM and saving pre-write snapshots |
-| `handoff_task` | Unified task lifecycle: `pull` (list/get/claim in one call) & `push` (propose/checkpoint/submit with inline deliverables) |
-
----
-
-## 5. Security & Usage Notes
-
-1. **Do not sync proprietary or sensitive code**: Consumer Gemini APP with Connected Apps typically requires `Keep Activity` enabled. Only use this with personal projects, open-source code, or sanitized material — **never upload confidential company source code, PII, or production credentials**.
-2. **Protect path-key URLs**: If using `/mcp/u/<key>`, ensure reverse proxies strip path keys from logs (see [deploy/Caddyfile.example](./deploy/Caddyfile.example) and [deploy/nginx.conf.example](./deploy/nginx.conf.example)).
-3. **Toggleable secret redaction (`REDACTION_ENABLED=true`)**: Enabled by default to mask API keys/tokens in MCP outputs and audit logs before truncation; toggleable via `--no-redaction`, `GET/PUT /api/redaction`, or `gemini-handoff redaction [status|on|off]`.
-4. **Review cloud deliverables before executing commands**: Always inspect pulled reports and `handoff_task` proposals before running suggested shell commands.
-5. **Account isolation**: `TENANT_ISOLATION=true` is enabled by default so different account keys stay isolated in separate queues, files, and snapshots.
-
-See [SECURITY.md](./SECURITY.md) ([中文](./SECURITY.zh-CN.md)) for the full threat model, [docs/architecture-note.md](./docs/architecture-note.md) ([中文](./docs/architecture-note.zh-CN.md)) for the design background, and [CHANGELOG.md](./CHANGELOG.md) ([中文](./CHANGELOG.zh-CN.md)) for release notes.
+| Group | Name | Purpose |
+| :--- | :--- | :--- |
+| Base | `workspace_brief` | Mounts (`ro`/`rw`), 2-level tree, git summary, redaction status, and queue counts (`<= 1.5 KB`) |
+| Base | `batch_search` | Run 1–20 concurrent text, regex, glob, fuzzy path, or read-only git queries |
+| Base | `read_slices` | Read 1–20 file slices, 1–40 symbol outlines, or live `harness://state/*` views |
+| Base | `apply_edits` | Atomic multi-file writes or hunk edits (1–25 ops) in `:rw` mounts with pre-write snapshots |
+| Base | `handoff_task` | Pull/claim dispatched tasks or push proposals, checkpoints, and completed deliverables |
+| Extension (opt-in) | `ext_invoke` | Invoke imported local stdio MCP servers with 1–10 step `parallel`/`sequence` batching and policy hooks |
+| Extension (opt-in) | `cli_run` | Run `bash` or `pwsh` commands inside allowed mounts; auto-backgrounds after 8 s with log spill |
+| Live State | `harness://state/*` | 6 redacted read-only views: `overview`, `jobs`, `nodes`, `mcp-pool`, `approvals`, `telemetry` |
 
 ---
 
-## 6. Optional: 24/7 Cloud Hosting (Docker / VPS)
-
-Want mobile Gemini APP to stay connected and submit `propose_task` ideas even when your laptop is powered off?
-
-- **Docker Compose + Caddy**: Set `PUBLIC_BASE_URL` in `.env`, copy `deploy/Caddyfile.example` to `deploy/Caddyfile`, and run:
-  ```bash
-  docker compose --profile caddy up -d --build
-  ```
-- **Systemd + Nginx**: See [deploy/gemini-handoff.service](./deploy/gemini-handoff.service) and [deploy/nginx.conf.example](./deploy/nginx.conf.example).
-- **Split Admin Port (Recommended)**: Set `ADMIN_PORT=8788` and `ADMIN_HOST=127.0.0.1` so `/api/tasks` and `/api/sync` are never exposed on the public MCP port (`8787`).
-- **Avoid sleeping free container tiers**: Platforms that sleep after idle periods or wipe ephemeral disks on restart will drop MCP connections and lose unpulled tasks/snapshots.
-
----
-
-## 7. Run Tests & License
+## Testing
 
 ```bash
 npm test
 ```
 
-Licensed under the [MIT License](./LICENSE).
+Runs the built-in Node test suite covering security redlines, mounts and snapshots, multi-device reverse channels, batch execution, tiered `.env` protection, compression telemetry, `harness://state/*`, extension scanning/importing, and pairing flows (78 unit tests passing).
+
+---
+
+## Documentation
+
+- [Changelog (EN)](./CHANGELOG.md) / [更新日志（中文）](./CHANGELOG.zh-CN.md)
+- [Security (EN)](./SECURITY.md) / [安全说明（中文）](./SECURITY.zh-CN.md)
+- [Local Agent Skill (EN)](./skills/gemini-handoff/SKILL.md) / [中文说明](./skills/gemini-handoff/README.zh-CN.md)
+- [Environment Template (`.env.example`)](./.env.example)

@@ -1,7 +1,5 @@
 FROM node:24-alpine
 
-RUN apk add --no-cache ripgrep
-
 WORKDIR /app
 
 COPY package.json ./
@@ -13,10 +11,7 @@ RUN mkdir -p /data && chown -R node:node /app /data
 
 ENV HOST=0.0.0.0 \
     PORT=8787 \
-    DATA_DIR=/data \
-    MCP_PROFILE=compact \
-    REDACTION_ENABLED=true \
-    MCP_INLINE_BUDGET_BYTES=8800
+    DATA_DIR=/data
 
 EXPOSE 8787
 VOLUME ["/data"]

@@ -1,321 +1,251 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { normalizeSlashes } from "./http-utils.mjs";
+import { clampInt } from "./http-utils.mjs";
 import { parseUnifiedMounts } from "./mounts.mjs";
-import { isValidMountAlias, timingSafeEqualStr } from "./security.mjs";
+import { timingSafeEqualStr } from "./security.mjs";
 
-const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
-export const PROJECT_ROOT = path.resolve(MODULE_DIR, "..");
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+export const PROJECT_ROOT = path.resolve(__dirname, "..");
 
-let pkgVersion = "1.2.0";
+let pkgVersion = "1.6.0";
 try {
-  const pkg = JSON.parse(fs.readFileSync(path.join(PROJECT_ROOT, "package.json"), "utf8"));
-  if (typeof pkg?.version === "string" && pkg.version.trim()) pkgVersion = pkg.version.trim();
+  pkgVersion = JSON.parse(fs.readFileSync(path.join(PROJECT_ROOT, "package.json"), "utf8")).version || pkgVersion;
 } catch {}
 export const APP_VERSION = pkgVersion;
 
-export function parseBoolean(value, fallback = false) {
-  if (typeof value === "boolean") return value;
-  if (value === undefined || value === null || value === "") return fallback;
-  const lower = String(value).trim().toLowerCase();
-  if (["1", "true", "yes", "on"].includes(lower)) return true;
-  if (["0", "false", "no", "off"].includes(lower)) return false;
+export function parseBoolean(val, fallback = false) {
+  if (typeof val === "boolean") return val;
+  if (val === undefined || val === null || val === "") return fallback;
+  const s = String(val).trim().toLowerCase();
+  if (["1", "true", "yes", "on"].includes(s)) return true;
+  if (["0", "false", "no", "off"].includes(s)) return false;
   return fallback;
 }
 
-function parseBoundedInt(value, fallback, min, max) {
-  if (value === undefined || value === null || value === "") return fallback;
-  const num = Number(value);
-  if (!Number.isFinite(num)) return fallback;
-  return Math.max(min, Math.min(max, Math.trunc(num)));
-}
+export const parseBoundedInt = clampInt;
 
 export function normalizeWritePrefixes(raw) {
-  const list = Array.isArray(raw) ? raw : String(raw ?? "").split(",").map((s) => s.trim());
-  const cleaned = [];
-  for (const item of list) {
-    const norm = normalizeSlashes(String(item ?? "").trim()).replace(/^\/+/, "").replace(/\/+$/, "");
-    if (!norm || norm === "." || norm.includes("..")) continue;
-    cleaned.push(norm);
-  }
-  return [...new Set(cleaned)];
+  if (!raw) return [];
+  const items = Array.isArray(raw) ? raw : String(raw).split(/[,;\r\n]+/);
+  return items.map((s) => String(s).trim().replace(/\\/g, "/").replace(/^\/+|\/+$/g, "")).filter(Boolean);
 }
 
-export function parseMountSpec(raw, baseDir) {
-  if (!raw) return {};
-  let pairs = [];
-  if (typeof raw === "object" && !Array.isArray(raw)) {
-    pairs = Object.entries(raw);
-  } else {
-    const text = String(raw).trim();
-    if (!text) return {};
-    if (text.startsWith("{")) {
-      const parsed = JSON.parse(text);
-      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) pairs = Object.entries(parsed);
-    } else {
-      for (const entry of text.split(/[;\r\n]+/)) {
-        const trimmed = entry.trim();
-        if (!trimmed) continue;
-        const eq = trimmed.indexOf("=");
-        if (eq <= 0) throw new Error(`Invalid mount entry '${trimmed}'`);
-        pairs.push([trimmed.slice(0, eq).trim(), trimmed.slice(eq + 1).trim()]);
-      }
-    }
-  }
-  const mounts = {};
-  for (const [aliasRaw, targetRaw] of pairs) {
-    const alias = String(aliasRaw).trim();
-    const target = String(targetRaw ?? "").trim();
-    if (!isValidMountAlias(alias)) throw new Error(`Invalid mount alias '${alias}'`);
-    if (!target) throw new Error(`Mount '${alias}' is missing a directory path`);
-    mounts[alias] = path.resolve(baseDir, target);
-  }
-  return mounts;
+export function parseMountSpec(raw, baseDir = PROJECT_ROOT) {
+  const out = {};
+  for (const m of parseUnifiedMounts(raw, baseDir)) out[m.name] = m.path;
+  return out;
 }
 
-export function loadEnvFile(envPath, { override = false, assignToProcessEnv = true } = {}) {
-  if (!envPath || !fs.existsSync(envPath)) return {};
-  const content = fs.readFileSync(envPath, "utf8");
+export function loadEnvFile(envPath = path.join(PROJECT_ROOT, ".env"), { override = false, assignToProcessEnv = false } = {}) {
   const parsed = {};
-  for (const rawLine of content.split(/\r?\n/)) {
-    const trimmed = rawLine.trim();
-    if (!trimmed || trimmed.startsWith("#")) continue;
-    const line = trimmed.startsWith("export ") ? trimmed.slice(7).trim() : trimmed;
-    const eqIndex = line.indexOf("=");
-    if (eqIndex <= 0) continue;
-    const key = line.slice(0, eqIndex).trim();
-    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) continue;
-    let value = line.slice(eqIndex + 1).trim();
-    if ((value.startsWith('"') && value.endsWith('"') && value.length >= 2) || (value.startsWith("'") && value.endsWith("'") && value.length >= 2)) {
-      const quote = value[0];
-      value = value.slice(1, -1);
-      if (quote === '"') {
-        value = value.replace(/\\n/g, "\n").replace(/\\r/g, "\r").replace(/\\t/g, "\t").replace(/\\"/g, '"').replace(/\\\\/g, "\\");
-      }
-    } else {
-      const commentIndex = value.indexOf(" #");
-      if (commentIndex !== -1) value = value.slice(0, commentIndex).trim();
-    }
-    parsed[key] = value;
-    if (assignToProcessEnv && (override || process.env[key] === undefined)) process.env[key] = value;
+  if (!fs.existsSync(envPath)) return parsed;
+  const lines = fs.readFileSync(envPath, "utf8").split(/\r?\n/);
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("#")) continue;
+    const eq = line.indexOf("=");
+    if (eq <= 0) continue;
+    const key = line.slice(0, eq).trim();
+    let val = line.slice(eq + 1).trim();
+    if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) val = val.slice(1, -1);
+    parsed[key] = val;
+    if (assignToProcessEnv && (override || process.env[key] === undefined)) process.env[key] = val;
   }
   return parsed;
 }
 
 export function ensureStorageDirs(config) {
-  for (const dir of [config.dataDir, config.tasksDir, config.filesRoot, config.notesRoot, config.reposRoot, config.snapshotsDir].filter(Boolean)) {
-    fs.mkdirSync(dir, { recursive: true });
-  }
+  const dirs = [config.dataDir, config.tasksDir, config.filesRoot, config.notesRoot, config.reposRoot, config.snapshotsDir, config.tracesDir];
+  if (config.localAgentEnabled) dirs.push(config.runsDir, config.localAgentWorktreeDir);
+  if (config.extHarnessEnabled && config.extRoot) dirs.push(config.extRoot);
+  for (const d of dirs) if (d) fs.mkdirSync(d, { recursive: true });
 }
 
 export function parseAllowedOrigins(raw) {
-  const list = Array.isArray(raw) ? raw : String(raw ?? "").split(",").map((s) => s.trim());
-  const origins = [];
+  if (!raw) return [];
+  const list = Array.isArray(raw) ? raw : String(raw).split(/[,;\s]+/);
+  const out = [];
   for (const item of list) {
-    if (!item) continue;
-    try {
-      const u = new URL(item);
-      if (u.protocol === "http:" || u.protocol === "https:") origins.push(u.origin);
-    } catch {}
+    const s = String(item || "").trim();
+    if (!s) continue;
+    try { out.push(new URL(s).origin); } catch {}
   }
-  return [...new Set(origins)];
+  return [...new Set(out)];
 }
 
 export function resolveTenantFilesRoot(config, account = "default") {
-  const clean = String(account || "default").trim().toLowerCase() || "default";
-  if (config?.tenantIsolation === false || clean === "default" || clean === "admin") return config.filesRoot;
-  if (!/^[a-z0-9_.@-]{1,64}$/.test(clean) || clean === "." || clean === "..") throw new Error(`Invalid account namespace: ${clean}`);
-  const baseDataDir = config.dataDir || path.dirname(config.filesRoot);
-  const tenantDir = path.join(baseDataDir, "accounts", clean, "files");
-  fs.mkdirSync(tenantDir, { recursive: true });
-  return tenantDir;
+  const base = config?.filesRoot;
+  if (!base) return "";
+  const norm = String(account || "default").trim().toLowerCase();
+  if (!norm || norm === "default" || norm === "admin" || config?.tenantIsolation === false) return base;
+  const safe = norm.replace(/[^a-z0-9._-]/g, "_");
+  return path.join(base, "tenants", safe);
 }
 
-export function parseAccounts(rawPassphrases, defaultPassphrase = "") {
-  const accounts = new Map();
-  const addAccount = (name, passphrase) => {
-    const cleanName = String(name ?? "").trim().toLowerCase();
-    const cleanPass = String(passphrase ?? "").trim();
-    if (cleanName && cleanPass && /^[a-z0-9_-]{1,32}$/.test(cleanName)) accounts.set(cleanName, { name: cleanName, passphrase: cleanPass });
+export function parseAccounts(raw, fallbackPassphrase = "") {
+  const map = new Map();
+  const add = (name, pass) => {
+    const n = String(name || "").trim();
+    const p = String(pass || "").trim();
+    if (n && p && !map.has(n)) map.set(n, { name: n, passphrase: p });
   };
-  if (rawPassphrases) {
-    if (typeof rawPassphrases === "object" && !Array.isArray(rawPassphrases)) {
-      for (const [k, v] of Object.entries(rawPassphrases)) addAccount(k, v);
-    } else {
-      const str = String(rawPassphrases).trim();
-      if (str.startsWith("{")) {
-        try { for (const [k, v] of Object.entries(JSON.parse(str))) addAccount(k, v); } catch {}
-      }
-      if (accounts.size === 0) {
-        for (const token of str.split(/[;,]/)) {
-          const trimmed = token.trim();
-          const idx = trimmed.indexOf(":");
-          if (idx !== -1) addAccount(trimmed.slice(0, idx), trimmed.slice(idx + 1));
-        }
-      }
+  if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+    for (const [k, v] of Object.entries(raw)) add(k, v);
+  } else if (typeof raw === "string" && raw.trim()) {
+    for (const seg of raw.split(/[;\r\n,]+/)) {
+      const idx = seg.indexOf(":");
+      if (idx > 0) add(seg.slice(0, idx), seg.slice(idx + 1));
     }
   }
-  if (defaultPassphrase) {
-    const cleanPass = String(defaultPassphrase).trim();
-    if (cleanPass && !accounts.has("default")) accounts.set("default", { name: "default", passphrase: cleanPass });
-  }
-  return accounts;
+  if (fallbackPassphrase && !map.has("default")) add("default", fallbackPassphrase);
+  return map;
 }
 
 export function parseAccountKeys(raw) {
-  const accountKeys = new Map();
-  const addEntry = (name, key) => {
-    const cleanName = String(name ?? "").trim().toLowerCase();
-    const cleanKey = String(key ?? "").trim();
-    if (cleanName && /^[a-z0-9_.@-]{1,64}$/.test(cleanName) && cleanKey.length >= 8 && /^[A-Za-z0-9._~-]+$/.test(cleanKey)) {
-      accountKeys.set(cleanName, { name: cleanName, key: cleanKey });
-    }
+  const map = new Map();
+  const add = (name, key) => {
+    const n = String(name || "").trim();
+    const k = String(key || "").trim();
+    if (n && k.length >= 16) map.set(n, { name: n, key: k });
   };
-  if (raw) {
-    if (typeof raw === "object" && !Array.isArray(raw)) {
-      for (const [k, v] of Object.entries(raw)) addEntry(k, v);
-    } else {
-      const str = String(raw).trim();
-      if (str.startsWith("{")) {
-        try {
-          const parsed = JSON.parse(str);
-          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-            for (const [k, v] of Object.entries(parsed)) addEntry(k, v);
-          }
-        } catch {}
-      }
-      if (accountKeys.size === 0) {
-        for (const token of str.split(/[;,]/)) {
-          const trimmed = token.trim();
-          const idx = trimmed.indexOf(":");
-          if (idx !== -1) addEntry(trimmed.slice(0, idx), trimmed.slice(idx + 1));
-        }
-      }
+  if (raw instanceof Map) return raw;
+  if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+    for (const [k, v] of Object.entries(raw)) add(k, v);
+  } else if (typeof raw === "string" && raw.trim()) {
+    for (const seg of raw.split(/[;\r\n,]+/)) {
+      const idx = seg.indexOf(":");
+      if (idx > 0) add(seg.slice(0, idx), seg.slice(idx + 1));
     }
   }
-  return accountKeys;
+  return map;
 }
 
-export function resolveAccountByPathKey(providedKey, config) {
-  if (typeof providedKey !== "string" || !providedKey) return null;
-  let matched = null;
-  for (const entry of (config.accountKeys || new Map()).values()) {
-    if (timingSafeEqualStr(providedKey, entry.key)) matched = { name: entry.name };
-  }
-  return matched;
-}
-
-export function resolveAccountByPassphrase(passphrase, config) {
-  if (typeof passphrase !== "string" || !passphrase) return null;
-  for (const account of (config.accounts || new Map()).values()) {
-    if (timingSafeEqualStr(passphrase, account.passphrase)) return account;
-  }
-  if (config.ownerPassphrase && timingSafeEqualStr(passphrase, config.ownerPassphrase)) {
-    return { name: "default", passphrase: config.ownerPassphrase };
+export function resolveAccountByPathKey(rawKey, config) {
+  const key = String(rawKey || "").trim();
+  if (!key || !config?.accountKeys?.size) return null;
+  for (const acc of config.accountKeys.values()) {
+    if (timingSafeEqualStr(key, acc.key)) return acc;
   }
   return null;
 }
 
-function parseToolAllowlist(raw) {
-  if (!raw) return [];
-  const list = Array.isArray(raw) ? raw : String(raw).split(",");
-  return [...new Set(list.map((s) => String(s ?? "").trim()).filter(Boolean))];
+export function resolveAccountByPassphrase(rawPass, config) {
+  const pass = String(rawPass || "").trim();
+  if (!pass || !config?.accounts?.size) return null;
+  for (const acc of config.accounts.values()) {
+    if (timingSafeEqualStr(pass, acc.passphrase)) return acc;
+  }
+  return null;
 }
 
-export function parseServerCliArgs(argv = []) {
-  const overrides = {};
+export function parseToolAllowlist(raw) {
+  if (!raw) return null;
+  const list = (Array.isArray(raw) ? raw : String(raw).split(",")).map((s) => s.trim()).filter(Boolean);
+  return list.length ? new Set(list) : null;
+}
+
+export function parseServerCliArgs(argv = process.argv.slice(2)) {
+  const out = {};
   for (let i = 0; i < argv.length; i += 1) {
-    const arg = argv[i];
-    if (arg === "--no-redaction") overrides.redactionEnabled = false;
-    else if (arg.startsWith("--redaction=")) overrides.redactionEnabled = parseBoolean(arg.slice(12), true);
-    else if (arg.startsWith("--profile=")) overrides.mcpProfile = arg.slice(10).trim();
-    else if (arg === "--profile" && argv[i + 1]) overrides.mcpProfile = argv[++i].trim();
-    else if (arg.startsWith("--tools=")) overrides.mcpTools = arg.slice(8).trim();
-    else if (arg === "--tools" && argv[i + 1]) overrides.mcpTools = argv[++i].trim();
-    else if (arg.startsWith("--schema-compat=")) overrides.schemaCompat = arg.slice(16).trim();
-    else if (arg.startsWith("--env=") || (arg === "--env" && argv[i + 1])) {
-      overrides.envPath = path.resolve(arg.startsWith("--env=") ? arg.slice(6) : argv[++i]);
-    }
+    const a = argv[i];
+    if (a === "--port" && argv[i + 1]) out.port = Number(argv[++i]);
+    else if (a === "--host" && argv[i + 1]) out.host = argv[++i];
+    else if (a === "--env" && argv[i + 1]) out.envPath = argv[++i];
+    else if (a === "--read-only") out.readOnlyMode = true;
   }
-  return overrides;
+  return out;
 }
 
 export function loadConfig(overrides = {}) {
-  const { envPath = path.join(PROJECT_ROOT, ".env"), skipDotEnv = false, ...restOverrides } = overrides;
-  const fileEnv = skipDotEnv ? {} : loadEnvFile(envPath, { override: false, assignToProcessEnv: false });
-  const pick = (envKey, overrideKey, fallback = "") => {
-    if (restOverrides[overrideKey] !== undefined && restOverrides[overrideKey] !== null) return restOverrides[overrideKey];
-    if (process.env[envKey] !== undefined) return process.env[envKey];
-    if (fileEnv[envKey] !== undefined) return fileEnv[envKey];
-    return fallback;
-  };
-  const baseDir = restOverrides.baseDir ? path.resolve(restOverrides.baseDir) : PROJECT_ROOT;
-  const rawDataDir = String(pick("DATA_DIR", "dataDir", "./data")).trim() || "./data";
-  const dataDir = path.resolve(baseDir, rawDataDir);
-  const resolveBucketDir = (envKey, overrideKey, defaultSubdir) => {
-    const raw = String(pick(envKey, overrideKey, "")).trim();
-    return raw ? path.resolve(baseDir, raw) : path.join(dataDir, defaultSubdir);
-  };
-  const rawPort = Number(pick("PORT", "port", 8787));
-  const port = Number.isInteger(rawPort) && rawPort >= 0 && rawPort <= 65535 ? rawPort : 8787;
+  const { envPath = path.join(PROJECT_ROOT, ".env"), skipDotEnv = false, ...rest } = overrides;
+  const fileEnv = skipDotEnv ? {} : loadEnvFile(envPath);
+  const pick = (ek, ok, fb = "") => (rest[ok] !== undefined && rest[ok] !== null ? rest[ok] : process.env[ek] !== undefined ? process.env[ek] : fileEnv[ek] !== undefined ? fileEnv[ek] : fb);
+  const baseDir = rest.baseDir ? path.resolve(rest.baseDir) : PROJECT_ROOT;
+  const dataDir = path.resolve(baseDir, String(pick("DATA_DIR", "dataDir", "./data")).trim() || "./data");
+  const dir = (ek, ok, sub) => { const r = String(pick(ek, ok, "")).trim(); return r ? path.resolve(baseDir, r) : path.join(dataDir, sub); };
+
+  const port = clampInt(pick("PORT", "port", 8787), 8787, 0, 65535);
   const host = String(pick("HOST", "host", "127.0.0.1")).trim() || "127.0.0.1";
   const rawAdminPort = pick("ADMIN_PORT", "adminPort", "");
-  const parsedAdminPort = rawAdminPort === "" ? null : Number(rawAdminPort);
-  const adminPort = parsedAdminPort !== null && Number.isInteger(parsedAdminPort) && parsedAdminPort >= 0 && parsedAdminPort <= 65535 ? parsedAdminPort : null;
+  const adminPort = rawAdminPort === "" ? null : clampInt(rawAdminPort, null, 0, 65535);
   const adminHost = String(pick("ADMIN_HOST", "adminHost", "127.0.0.1")).trim() || "127.0.0.1";
   const publicBaseUrl = String(pick("PUBLIC_BASE_URL", "publicBaseUrl", "")).trim().replace(/\/+$/, "");
 
   const ownerPassphrase = String(pick("OWNER_PASSPHRASE", "ownerPassphrase", "")).trim();
   const accounts = parseAccounts(pick("OWNER_PASSPHRASES", "ownerPassphrases", ""), ownerPassphrase);
   const accountKeys = parseAccountKeys(pick("MCP_ACCOUNT_KEYS", "mcpAccountKeys", ""));
-  const primaryPassphrase = ownerPassphrase || accounts.values().next().value?.passphrase || "";
+  const primaryPass = ownerPassphrase || accounts.values().next().value?.passphrase || "";
   const adminToken = String(pick("ADMIN_TOKEN", "adminToken", "")).trim();
-  if ((!primaryPassphrase && accountKeys.size === 0) || !adminToken) {
+  if ((!primaryPass && accountKeys.size === 0) || !adminToken) {
     throw new Error("Missing OWNER_PASSPHRASE (or MCP_ACCOUNT_KEYS) or ADMIN_TOKEN.");
   }
 
-  const rawAllowedUris = pick("ALLOWED_REDIRECT_URIS", "allowedRedirectUris", "");
-  const allowedRedirectUris = Array.isArray(rawAllowedUris)
-    ? rawAllowedUris.map((u) => String(u).trim()).filter(Boolean)
-    : String(rawAllowedUris).split(",").map((u) => u.trim()).filter(Boolean);
+  const extHarnessEnabled = parseBoolean(pick("EXT_HARNESS_ENABLED", "extHarnessEnabled", false), false);
+  const extRoot = dir("EXT_ROOT", "extRoot", "ext");
+  const rawTraces = String(pick("TRACES_DIR", "tracesDir", "")).trim();
+  const tracesDir = rawTraces ? path.resolve(baseDir, rawTraces) : (extHarnessEnabled ? path.join(extRoot, "traces") : path.join(dataDir, "traces"));
 
+  const rawRedir = pick("ALLOWED_REDIRECT_URIS", "allowedRedirectUris", "");
+  const allowedRedirectUris = (Array.isArray(rawRedir) ? rawRedir : String(rawRedir).split(",")).map((u) => String(u).trim()).filter(Boolean);
   const rawProfile = String(pick("MCP_PROFILE", "mcpProfile", "compact")).trim().toLowerCase();
-  const mcpProfile = ["compact", "minimal", "legacy"].includes(rawProfile) ? rawProfile : "compact";
-  const mcpTools = parseToolAllowlist(pick("MCP_TOOLS", "mcpTools", ""));
-  const schemaCompat = String(pick("MCP_SCHEMA_COMPAT", "schemaCompat", "standard")).trim().toLowerCase() === "minimal" ? "minimal" : "standard";
-  const redactionEnabled = parseBoolean(pick("REDACTION_ENABLED", "redactionEnabled", true), true);
-  const inlineBudgetBytes = parseBoundedInt(pick("MCP_INLINE_BUDGET_BYTES", "inlineBudgetBytes", 8800), 8800, 1024, 100_000);
-  const briefBudgetBytes = parseBoundedInt(pick("MCP_BRIEF_BUDGET_BYTES", "briefBudgetBytes", 1536), 1536, 512, 8192);
+  const rawAgentMode = String(pick("LOCAL_AGENT_MODE", "localAgentMode", "default")).trim().toLowerCase();
 
   const config = {
-    port, host, adminPort, adminHost, publicBaseUrl, dataDir,
+    port, host, adminPort, adminHost, publicBaseUrl,
+    cloudBaseUrl: String(pick("CLOUD_BASE_URL", "cloudBaseUrl", "") || publicBaseUrl).trim().replace(/\/+$/, ""),
+    hostedMode: parseBoolean(pick("HOSTED_MODE", "hostedMode", false), false),
+    dataDir,
     tasksDir: path.join(dataDir, "tasks"),
-    filesRoot: resolveBucketDir("FILES_ROOT", "filesRoot", "files"),
-    notesRoot: resolveBucketDir("NOTES_ROOT", "notesRoot", "notes"),
-    reposRoot: resolveBucketDir("REPOS_ROOT", "reposRoot", "repos"),
+    filesRoot: dir("FILES_ROOT", "filesRoot", "files"),
+    notesRoot: dir("NOTES_ROOT", "notesRoot", "notes"),
+    reposRoot: dir("REPOS_ROOT", "reposRoot", "repos"),
     snapshotsDir: path.join(dataDir, "snapshots"),
+    runsDir: path.join(dataDir, "runs"),
+    tracesDir,
+    threadsFile: path.join(dataDir, "threads.json"),
     auditLogFile: path.join(dataDir, "audit.jsonl"),
     oauthStateFile: path.join(dataDir, "oauth-state.json"),
     ownerPassphrase, accounts, accountKeys, adminToken,
     staticOAuthClientId: String(pick("STATIC_OAUTH_CLIENT_ID", "staticOAuthClientId", "")).trim(),
     staticOAuthClientSecret: String(pick("STATIC_OAUTH_CLIENT_SECRET", "staticOAuthClientSecret", "")).trim(),
-    allowedRedirectUris, mcpProfile, mcpTools, schemaCompat, redactionEnabled, inlineBudgetBytes, briefBudgetBytes,
+    allowedRedirectUris,
+    allowedOrigins: parseAllowedOrigins(pick("ALLOWED_ORIGINS", "allowedOrigins", "")),
+    mcpProfile: ["compact", "minimal", "legacy"].includes(rawProfile) ? rawProfile : "compact",
+    mcpTools: parseToolAllowlist(pick("MCP_TOOLS", "mcpTools", "")),
+    schemaCompat: String(pick("MCP_SCHEMA_COMPAT", "schemaCompat", "standard")).trim().toLowerCase() === "minimal" ? "minimal" : "standard",
+    redactionEnabled: parseBoolean(pick("REDACTION_ENABLED", "redactionEnabled", true), true),
+    inlineBudgetBytes: clampInt(pick("MCP_INLINE_BUDGET_BYTES", "inlineBudgetBytes", 8800), 8800, 1024, 100_000),
+    briefBudgetBytes: clampInt(pick("MCP_BRIEF_BUDGET_BYTES", "briefBudgetBytes", 1536), 1536, 512, 8192),
     readOnlyMode: parseBoolean(pick("READ_ONLY_MODE", "readOnlyMode", false), false),
     writeAllowedPrefixes: normalizeWritePrefixes(pick("WRITE_ALLOWED_PREFIXES", "writeAllowedPrefixes", "")),
+    snapshotRetention: clampInt(pick("SNAPSHOT_RETENTION", "snapshotRetention", 20), 20, 1, 200),
     tenantIsolation: parseBoolean(pick("TENANT_ISOLATION", "tenantIsolation", true), true),
-    allowedOrigins: parseAllowedOrigins(pick("ALLOWED_ORIGINS", "allowedOrigins", "")),
-    sessionTtlMs: parseBoundedInt(pick("MCP_SESSION_TTL_MS", "sessionTtlMs", 20 * 60 * 1000), 20 * 60 * 1000, 60 * 1000, 24 * 60 * 60 * 1000),
-    zeroCallSessionTtlMs: parseBoundedInt(pick("MCP_ZERO_CALL_SESSION_TTL_MS", "zeroCallSessionTtlMs", 5 * 60 * 1000), 5 * 60 * 1000, 30 * 1000, 60 * 60 * 1000),
-    maxSessions: parseBoundedInt(pick("MCP_MAX_SESSIONS", "maxSessions", 256), 256, 16, 2000),
-    maxWriteBytes: parseBoundedInt(pick("MAX_WRITE_BYTES", "maxWriteBytes", 2 * 1024 * 1024), 2 * 1024 * 1024, 1024, 10 * 1024 * 1024),
-    snapshotRetention: parseBoundedInt(pick("SNAPSHOT_RETENTION", "snapshotRetention", 20), 20, 0, 200),
-    maxToolCallsPerMinute: parseBoundedInt(pick("MAX_TOOL_CALLS_PER_MINUTE", "maxToolCallsPerMinute", 120), 120, 0, 10_000),
-    oauthMaxFailedAuth: parseBoundedInt(pick("OAUTH_MAX_FAILED_AUTH", "oauthMaxFailedAuth", 15), 15, 1, 1000),
     mounts: parseUnifiedMounts(pick("MOUNTS", "mounts", ""), baseDir),
-    repoMounts: parseMountSpec(pick("REPO_MOUNTS", "repoMounts", ""), baseDir),
     noteMounts: parseMountSpec(pick("NOTE_MOUNTS", "noteMounts", ""), baseDir),
-    bridgeUrl: String(pick("BRIDGE_URL", "bridgeUrl", "") || pick("HANDOFF_URL", "handoffUrl", "http://127.0.0.1:8787")).trim().replace(/\/+$/, ""),
+    repoMounts: parseMountSpec(pick("REPO_MOUNTS", "repoMounts", ""), baseDir),
+    localAgentEnabled: parseBoolean(pick("LOCAL_AGENT_ENABLED", "localAgentEnabled", false), false),
+    localAgentDriver: String(pick("LOCAL_AGENT_DRIVER", "localAgentDriver", "acp:agy")).trim().toLowerCase() || "acp:agy",
+    localAgentBin: String(pick("LOCAL_AGENT_BIN", "localAgentBin", "")).trim(),
+    localAgentMode: ["plan", "default", "accept-edits"].includes(rawAgentMode) ? rawAgentMode : "default",
+    localAgentRepoDir: pick("LOCAL_AGENT_REPO_DIR", "localAgentRepoDir", "") ? path.resolve(baseDir, String(pick("LOCAL_AGENT_REPO_DIR", "localAgentRepoDir", ""))) : "",
+    localAgentWorktreeDir: pick("LOCAL_AGENT_WORKTREE_DIR", "localAgentWorktreeDir", "") ? path.resolve(baseDir, String(pick("LOCAL_AGENT_WORKTREE_DIR", "localAgentWorktreeDir", ""))) : path.join(dataDir, "worktrees"),
+    tunnelToken: String(pick("TUNNEL_TOKEN", "tunnelToken", "")).trim(),
+    localChannelHeartbeatMs: clampInt(pick("LOCAL_CHANNEL_HEARTBEAT_MS", "localChannelHeartbeatMs", 45_000), 45_000, 1_000, 120_000),
+    localChannelTimeoutMs: clampInt(pick("LOCAL_CHANNEL_TIMEOUT_MS", "localChannelTimeoutMs", 45_000), 45_000, 1_000, 300_000),
+    localChannelConflictRetryAfterSec: clampInt(pick("LOCAL_CHANNEL_CONFLICT_RETRY_AFTER_SEC", "localChannelConflictRetryAfterSec", 15), 15, 1, 300),
+    localChannelConflictWindowMs: clampInt(pick("LOCAL_CHANNEL_CONFLICT_WINDOW_MS", "localChannelConflictWindowMs", 5_000), 5_000, 0, 60_000),
+    localChannelMaxNodes: clampInt(pick("LOCAL_CHANNEL_MAX_NODES", "localChannelMaxNodes", 16), 16, 1, 128),
+    localNodeId: String(pick("LOCAL_NODE_ID", "localNodeId", "")).trim(),
+    daemonAlwaysOn: parseBoolean(pick("DAEMON_ALWAYS_ON", "daemonAlwaysOn", false), false),
+    daemonControlPort: clampInt(pick("DAEMON_CONTROL_PORT", "daemonControlPort", 18789), 18789, 0, 65535),
+    daemonGraceMs: clampInt(pick("DAEMON_GRACE_MS", "daemonGraceMs", 120_000), 120_000, 1_000, 3_600_000),
+    toolRateLimit: clampInt(pick("TOOL_RATE_LIMIT", "toolRateLimit", 120), 120, 0, 100_000),
+    extHarnessEnabled, extRoot,
+    extMaxConcurrent: clampInt(pick("EXT_MAX_CONCURRENT", "extMaxConcurrent", 4), 4, 1, 5),
+    extIdleMs: clampInt(pick("EXT_IDLE_MS", "extIdleMs", 120_000), 120_000, 5_000, 3_600_000),
+    extCliSyncTimeoutMs: clampInt(pick("EXT_CLI_SYNC_TIMEOUT_MS", "extCliSyncTimeoutMs", 8_000), 8_000, 500, 30_000),
+    extCliInlineMaxBytes: clampInt(pick("EXT_CLI_INLINE_MAX_BYTES", "extCliInlineMaxBytes", 6_144), 6_144, 1_024, 32_768),
   };
   ensureStorageDirs(config);
   return config;
